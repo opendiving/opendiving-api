@@ -12,6 +12,7 @@ profile is 314 samples covering 3 163 seconds with a 43-second hole in it, and n
 put a sample in that hole.
 """
 
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -20,7 +21,7 @@ from src.app.core.schemas import NOTES_MAX_LENGTH
 from src.app.schemas.dive_mixture import DiveMixtureRead
 from src.app.schemas.dive_profile import ProfileEventType
 from src.app.services.dive_files import fold_tank_pressures
-from src.app.services.dive_merge import DiveFigures, dive_figures, merged_notes
+from src.app.services.dive_merge import DiveFigures, dive_figures, merge_order, merged_notes
 from src.app.services.dive_profiles import (
     NormalizedProfile,
     ProfileEvent,
@@ -31,7 +32,6 @@ from src.app.services.dive_profiles import (
     profile_from_data,
     shift_profile,
 )
-from src.app.services.dive_recordings import starts_before
 
 # The first record: 19 samples at 10 s, ending at 180.
 FIRST_PART_SAMPLES = 19
@@ -239,17 +239,29 @@ class TestReadingAStoredProfileBack:
         assert decoded.pressure == [] and decoded.events == []
 
 
+@dataclass(frozen=True)
+class _Dive:
+    id: int
+    start_time: datetime
+    utc_offset_minutes: int | None
+
+
+def _survivor(*dives: _Dive) -> int:
+    return merge_order(dives)[0].id
+
+
 class TestWhichDiveSurvives:
-    """The *Clocks* rule as an ordering. Same rule as the match gates' delta, because the two
-    are asked of the same pair and an ordering derived any other way would contradict the
-    distance the gates measured.
+    """The *Clocks* rule as an ordering, over every dive of a request on one clock. Same rule as
+    the match gates' delta, because the two are asked of the same dives and an ordering derived
+    any other way would contradict the distance the gates measured.
     """
 
-    def test_two_dives_with_offsets_are_compared_as_instants(self) -> None:
+    def test_dives_with_offsets_are_compared_as_instants(self) -> None:
         noon_utc = datetime(2026, 9, 8, 12, 0, tzinfo=UTC)
+        earlier = _Dive(2, noon_utc, 180)
+        later = _Dive(1, noon_utc + timedelta(seconds=1), 180)
 
-        assert starts_before(noon_utc, 180, noon_utc + timedelta(seconds=1), 180)
-        assert not starts_before(noon_utc + timedelta(seconds=1), 180, noon_utc, 180)
+        assert _survivor(later, earlier) == _survivor(earlier, later) == 2
 
     def test_an_offset_less_dive_is_compared_on_the_clock_face(self) -> None:
         """The corpus pair: a Perdix converted from Shearwater Cloud's UDDF carries no offset
@@ -257,11 +269,10 @@ class TestWhichDiveSurvives:
         `15:17:38+03:00` - an instant of `12:17:38Z`. On the clock faces their divers read,
         the Suunto went in 32 seconds first.
         """
-        perdix_wall_clock = datetime(2026, 9, 8, 15, 18, 10, tzinfo=UTC)
-        suunto_instant = datetime(2026, 9, 8, 12, 17, 38, tzinfo=UTC)
+        perdix = _Dive(1, datetime(2026, 9, 8, 15, 18, 10, tzinfo=UTC), None)
+        suunto = _Dive(2, datetime(2026, 9, 8, 12, 17, 38, tzinfo=UTC), 180)
 
-        assert starts_before(suunto_instant, 180, perdix_wall_clock, None)
-        assert not starts_before(perdix_wall_clock, None, suunto_instant, 180)
+        assert [dive.id for dive in merge_order([perdix, suunto])] == [2, 1]
 
     def test_the_stored_columns_alone_would_order_the_pair_backwards(self) -> None:
         """The trap the rule exists for, on a pair chosen to expose it. An offset-less
@@ -270,19 +281,28 @@ class TestWhichDiveSurvives:
         columns say the opposite by nearly three hours. Comparing them naively folds the
         wrong dive into the wrong one, which is the thing a merge cannot take back.
         """
-        offset_less = datetime(2026, 9, 8, 15, 17, 0, tzinfo=UTC)
-        instant = datetime(2026, 9, 8, 12, 17, 38, tzinfo=UTC)
+        offset_less = _Dive(2, datetime(2026, 9, 8, 15, 17, 0, tzinfo=UTC), None)
+        instant = _Dive(1, datetime(2026, 9, 8, 12, 17, 38, tzinfo=UTC), 180)
 
-        assert offset_less > instant
-        assert starts_before(offset_less, None, instant, 180)
+        assert offset_less.start_time > instant.start_time
+        assert _survivor(instant, offset_less) == 2
 
-    def test_equal_starts_are_neither_before_the_other(self) -> None:
-        """Strict on purpose: the caller breaks the tie itself, so the same two uuids merge
-        the same way round whichever order the request named them in."""
+    def test_one_dive_with_no_offset_puts_every_dive_on_the_clock_face(self) -> None:
+        """Three dives, two of them in different offsets: on instants the `+00:00` dive is
+        first, on clock faces it is last. One offset-less dive puts all three on clock faces,
+        so no pair is compared on a clock the third would contradict."""
+        zulu = _Dive(1, datetime(2026, 9, 8, 12, 10, tzinfo=UTC), 0)
+        local = _Dive(2, datetime(2026, 9, 8, 9, 20, tzinfo=UTC), 180)
+        offset_less = _Dive(3, datetime(2026, 9, 8, 12, 0, tzinfo=UTC), None)
+
+        assert [dive.id for dive in merge_order([zulu, local, offset_less])] == [3, 1, 2]
+        assert [dive.id for dive in merge_order([zulu, local])] == [2, 1]
+
+    def test_equal_starts_go_to_the_lower_id_whichever_order_they_were_named_in(self) -> None:
         noon = datetime(2026, 9, 8, 12, 0, tzinfo=UTC)
+        one, other = _Dive(5, noon, 0), _Dive(4, noon, None)
 
-        assert not starts_before(noon, 0, noon, 0)
-        assert not starts_before(noon, 180, noon - timedelta(minutes=180), None)
+        assert _survivor(one, other) == _survivor(other, one) == 4
 
 
 def _folded_in_milliseconds(first: ProfileSeries) -> NormalizedProfile:

@@ -6417,21 +6417,15 @@ names those files.
 
 ## Merging folds each computer's records and synthesises nothing
 
-`POST /dives/merge` folds 2 to 100 of one diver's dives in one transaction: a computer ends a dive
-after a surface delay or a restart, and the strict gate never folds one computer's records unasked.
-A hand-entered dive is a 422 naming it; a refused request writes nothing.
-
-The earliest dive survives by `merge_order`, on one clock for every dive (`seconds_on_one_clock`),
-ties by id; the rest are absorbed in that order and soft-deleted. Each arriving recording folds into
-the survivor's first same-device recording with a start, else it is appended, so two computers end
-as two recordings. A fold offsets each record by its start less the earliest's, joins in start order
-(`join_profiles`, gaps left empty) and caps once. Rejected: chained pair merges, re-capping at every
-step and committing half a session where a later step refuses. Provenance is `merge`; files stay.
-`submerged_time` and `avg_depth` are the primary fold's time in the water, else they stand. Blanks
-fill in arrival order; CNS, OTU and tank pressures go by side, the primary fold's winning a shared
-tank. Rejected: fill-only, which ends the dive at the first restart and halves its SAC. Fixes come
-from the merged files in attach order (`derive_dive_fixes`), not by side: one rule a client can
-predict.
+`POST /dives/merge` folds 2 to 100 dives in one transaction. The earliest survives by `merge_order`,
+on one clock (`seconds_on_one_clock`), ties by id. Each arriving recording folds into the survivor's
+first same-device recording with a start, else it is appended, so two computers end as two
+recordings. A fold offsets each record by its start less the earliest's, joins in start order, gaps
+left empty, and caps once. Rejected: chained pair merges, which re-cap at every step and commit half
+a session where a later step refuses. `submerged_time` and `avg_depth` are the primary fold's time
+in the water. Blanks fill in arrival order; CNS, OTU and tank pressures go by side, the primary fold
+winning a shared tank. Rejected: fill-only, which ends the dive at the first restart and halves its
+SAC. Fixes come from the files in attach order: one rule a client can predict.
 
 ## A merge is not a deletion
 
