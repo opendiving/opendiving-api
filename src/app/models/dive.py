@@ -115,6 +115,10 @@ class Dive(Base, PublicUUIDMixin, TimestampMixin, SoftDeleteMixin):
     merged_into_id: Mapped[int | None] = mapped_column(
         ForeignKey("dive.id", ondelete="SET NULL"), default=None, index=True
     )
+    # When the diver said this dive and the ones beside it are separate dives, after the app
+    # suggested merging them: the suggestion is not made on this dive again. This app's state
+    # rather than the dive's record, so no export writes it and no import reads it.
+    kept_separate_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
 
     # Where the diver got in and where they got out, in decimal degrees. Written by the
     # import path only - a dive computer's own satellite fixes, which the reader reduces to

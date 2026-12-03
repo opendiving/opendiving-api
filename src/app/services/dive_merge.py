@@ -1,30 +1,39 @@
-"""Folding two dives into one: which survives, what moves, and how two records land on one axis.
+"""Folding any number of dives into one: which survives, what moves, and how one computer's records
+land on one axis.
 
-**Why this exists at all.** A dive computer that shuts down mid-water - a battery, a flooded
-button, a diver who surfaced to reposition the boat - logs the dive as two records, and every
-path into this app then makes it two dives: the parse form offers one at a time, and logbook
-import refuses to fold them by design (one device's two records of one dive is the case the
-strict gate deliberately never admits). Merging is the diver saying *these two are one*, which
-is the one thing no gate can decide from the data.
+**Why this exists at all.** A dive computer ends a dive once its diver has been at the surface
+longer than a delay - ten seconds to ten minutes, by model and setting - and a computer that shuts
+down mid-water ends one too. A training dive with skills at the surface, or a diver who surfaced to
+reposition the boat, therefore reaches the logbook as a run of dives, and on two computers as two
+runs cut at different places. Logbook import refuses to fold them by design (one device's records
+of one dive is the case the strict gate deliberately never admits). Merging is the diver saying
+*these are one*, which is the one thing no gate can decide from the data.
 
-**The earlier dive survives and the later one is soft-deleted**, after everything on it moves.
-Nothing here is undone: no read finds the later dive again, and a diver who merges the wrong pair
-has to rebuild the second dive by hand. That is the same bargain `DELETE /dive/{uuid}` already
-offers, and the route says so. The later dive's row keeps its uuid and names the dive it joined
-(`merged_into_id`), so to an import and to the dive-computer list that uuid is the merged dive.
+**The earliest dive survives and every other is soft-deleted**, after everything on it moves.
+Nothing here is undone: no read finds an absorbed dive again, and a diver who merges the wrong ones
+has to rebuild them by hand. That is the same bargain `DELETE /dive/{uuid}` already offers, and the
+route says so. Each absorbed row keeps its uuid and names the dive it joined (`merged_into_id`), so
+to an import and to the dive-computer list that uuid is the merged dive.
 
-**Two branches, and the device test picks between them.** Two records of *one computer* fold
-into one recording - the later record's samples offset onto the earlier's clock, the gap where
-the computer was off left as a gap - and the dive's time in the water is read off the folded
-samples. Two *different* computers were both recording the whole time, so their recordings
-simply sit side by side on the surviving dive, which is Subsurface's *join* rather than its
-merge, and the dive keeps its figures.
+**Each recording that arrives folds or is appended, and the device test picks.** A computer's
+records fold into the surviving dive's recording of that computer - each record's samples offset
+onto the earliest record's clock, every gap where the computer was off left as a gap - and the
+dive's time in the water is read off its primary recording's folded samples. A recording of a
+computer the surviving dive holds no recording of is appended, which is Subsurface's *join* rather
+than its merge, so a session worn on two computers, each of which cut it up differently, ends as
+one dive with a recording for each.
+
+**One request is one merge, never a chain of pairs.** Each computer's samples are joined on one
+axis and capped once, every absorbed dive's notes join under a heading of their own, and a request
+the merge refuses writes nothing. Folding pair by pair would cap the joined samples again at every
+step and leave half a session merged where a later step refused.
 """
 
 import uuid as uuid_pkg
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Protocol
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -43,9 +52,16 @@ from ..models.dive_recording import DiveRecording
 from ..models.dive_species import DiveSpecies
 from ..models.dive_tag import DiveTag
 from ..schemas.dive import DiveReadInternal
-from ..schemas.dive_mixture import DiveMixtureCreate, DiveMixtureRead, as_create
+from ..schemas.dive_mixture import as_create
 from ..schemas.dive_profile import DEPTH_SCALE, MILLISECONDS_PER_SECOND
-from .dive_files import apply_gas_mapping, derive_dive_fixes, fold_tank_pressures, relabel_gas_numbers
+from .dive_files import (
+    apply_gas_mapping,
+    derive_dive_fixes,
+    fill_is_storable,
+    pair_cylinders,
+    pair_may_fill,
+    relabel_gas_numbers,
+)
 from .dive_profiles import (
     MERGE_PARSER_KEY,
     NormalizedProfile,
@@ -63,16 +79,15 @@ from .dive_recordings import (
     DEVICE_COLUMNS,
     READOUT_COLUMNS,
     DeviceIdentity,
-    delta_seconds,
     next_ordinal,
     same_device,
-    starts_before,
+    seconds_on_one_clock,
 )
 from .recording_shape import in_water_of
 
 
 class DiveNotMergeableError(Exception):
-    """These two dives cannot be folded into one, and the message says which and why."""
+    """These dives cannot be folded into one, and the message says which and why."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,16 +96,12 @@ class MergedDives:
 
     survivor_id: int
     survivor_uuid: uuid_pkg.UUID
-    removed_uuid: uuid_pkg.UUID
-    # Whether the two dives' primary recordings turned out to be one computer's two records
-    # of one dive and were folded into a single recording. False means the two recordings
-    # sit side by side on the surviving dive instead - a second computer, or a pair this
-    # could not place on one clock.
-    folded: bool
+    # The absorbed dives, in the order they were absorbed.
+    removed_uuids: tuple[uuid_pkg.UUID, ...]
 
 
 @dataclass(frozen=True, slots=True)
-class _Recording:
+class MergeRecording:
     """One recording as the merge reasons about it: where it sits and what recorded it."""
 
     id: int
@@ -98,6 +109,21 @@ class _Recording:
     start_time: datetime | None
     utc_offset_minutes: int | None
     device: DeviceIdentity
+
+
+@dataclass(slots=True)
+class MergeTarget:
+    """One recording the surviving dive holds once the merge is done, and the records that fold
+    into it."""
+
+    recording: MergeRecording
+    # The dive it came from: the surviving dive's own, or an absorbed one's where it is appended.
+    dive_id: int
+    # Its device as the records folding into it fill it, which is what the next record arriving
+    # is compared against: a record naming a serial makes the recording that computer's.
+    device: DeviceIdentity
+    # Each record folding into it with the dive it came from, in the order they arrived.
+    records: list[tuple[int, MergeRecording]] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,23 +135,102 @@ class DiveFigures:
     max_depth: float | None
 
 
+class _Placed(Protocol):
+    """What the merge's order reads off a dive."""
+
+    @property
+    def id(self) -> int: ...
+
+    @property
+    def start_time(self) -> datetime: ...
+
+    @property
+    def utc_offset_minutes(self) -> int | None: ...
+
+
 # ---------------------------------------------------------------- pure, DB-free
 
 
+def merge_order[T: _Placed](dives: Sequence[T]) -> list[T]:
+    """The dives earliest first, the order the earliest survives by and the others are absorbed in.
+
+    On one clock for all of them (`seconds_on_one_clock`): by instant where every dive records a
+    UTC offset, by wall clock where any does not. The row id breaks a tie, so dives whose starts
+    are equal on that clock resolve to the same survivor whichever order a request named them in.
+    """
+    positions = seconds_on_one_clock([(dive.start_time, dive.utc_offset_minutes) for dive in dives])
+    return [dive for _, _, dive in sorted(zip(positions, (dive.id for dive in dives), dives, strict=True))]
+
+
+def plan_recordings(
+    survivor_id: int,
+    survivor_recordings: Sequence[MergeRecording],
+    absorbed: Sequence[tuple[int, Sequence[MergeRecording]]],
+) -> list[MergeTarget]:
+    """The surviving dive's recordings once every absorbed dive's have arrived, in ordinal order.
+
+    Each recording that arrives, in the order of its dive and then of its ordinal, **folds into the
+    first recording of the same device that records a start, where it records one itself**, and is
+    otherwise appended after the last. A recording appended here is one a later arrival can fold
+    into, so a second computer's pieces end as one recording of that computer. The surviving dive's
+    own recordings keep their order, so its primary stays primary.
+
+    The device half of the test is decision-grade on its own; the starts are what makes a fold
+    expressible at all, since a record's samples are placed by its start and there is nothing to
+    place without one. A record that cannot be placed sits beside the others instead: nothing is
+    lost, it keeps its own samples, and the diver can delete whichever they do not want - where
+    refusing would block a merge whose sites, gear, species, people and notes are perfectly
+    mergeable over a clock reading nobody can supply.
+    """
+    targets = [
+        MergeTarget(recording=recording, dive_id=survivor_id, device=recording.device)
+        for recording in survivor_recordings
+    ]
+    for dive_id, recordings in absorbed:
+        for recording in recordings:
+            target = None
+            if recording.start_time is not None:
+                target = next(
+                    (
+                        candidate
+                        for candidate in targets
+                        if candidate.recording.start_time is not None
+                        and same_device(candidate.device, recording.device)
+                    ),
+                    None,
+                )
+            if target is None:
+                targets.append(MergeTarget(recording=recording, dive_id=dive_id, device=recording.device))
+            else:
+                target.records.append((dive_id, recording))
+                target.device = _filled(target.device, recording.device)
+    return targets
+
+
+def _filled(device: DeviceIdentity, other: DeviceIdentity) -> DeviceIdentity:
+    """`device` with its blanks filled from `other`, as the fold fills the recording's columns."""
+    return DeviceIdentity(
+        brand=device.brand if device.brand is not None else other.brand,
+        model=device.model if device.model is not None else other.model,
+        serial=device.serial if device.serial is not None else other.serial,
+        dive_number=device.dive_number if device.dive_number is not None else other.dive_number,
+    )
+
+
 def dive_figures(depths_cm: Sequence[int | None], *, folded: NormalizedProfile | None) -> DiveFigures:
-    """The surviving dive's figures, by the branch the merge took.
+    """The surviving dive's figures, by whether its primary recording took part in a fold.
 
     **A fold's `submerged_time` and `avg_depth` are the time in the water over the folded samples**
-    (`in_water_of`), so the stretch between the two records counts when the first one's last
-    sample is deeper than the threshold - a computer that died at depth - and not when the
-    diver had surfaced. Neither the sampled span, which counts that surface stretch, nor the
-    two dives' submerged times summed, which drop the in-water one.
+    (`in_water_of`), so a stretch between two records counts when the record before it ends deeper
+    than the threshold - a computer that died at depth - and not when the diver had surfaced.
+    Neither the sampled span, which counts that surface stretch, nor the dives' submerged times
+    summed, which drop the in-water one.
 
-    **Side by side - `folded` is `None` - both stand.** Two computers recorded the same time in
-    the water, and the surviving dive's figures are its primary computer's. So do a fold's
-    when its samples hold no interval in the water.
+    **Where the primary took part in no fold - `folded` is `None` - both stand.** Any other
+    computer recorded the same time in the water, and the surviving dive's figures are its primary
+    computer's. So do a fold's when its samples hold no interval in the water.
 
-    `max_depth` is the deepest reading across every recording on either branch: a depth is a
+    `max_depth` is the deepest reading across every recording the dive then holds: a depth is a
     reading rather than an instant, and needs no axis.
     """
     in_water = in_water_of(folded)
@@ -140,20 +245,21 @@ def dive_figures(depths_cm: Sequence[int | None], *, folded: NormalizedProfile |
 
 
 def merged_notes(survivor: str, absorbed: str, *, dive_number: int) -> str:
-    """The surviving dive's notes with the other dive's appended under a line naming it.
+    """The surviving dive's notes with an absorbed dive's appended under a line naming it.
 
-    No read finds the other dive again, so its notes have nowhere else to go, and a diver who
-    wrote "lost the group at the wreck" on the second half wrote it about this dive. The
-    heading is what keeps the two apart afterwards - appending them bare would read as one
-    continuous entry that the diver never wrote.
+    No read finds the absorbed dive again, so its notes have nowhere else to go, and a diver who
+    wrote "lost the group at the wreck" on one piece wrote it about this dive. The heading is what
+    keeps them apart afterwards - appending them bare would read as one continuous entry that the
+    diver never wrote. Each absorbed dive's notes are appended to the result of the last, so every
+    heading sits at the top level, in the order the dives were absorbed.
 
-    **Nothing is written when the other dive had no notes.** A heading over an empty section
-    is noise in a field the diver owns, and the merge is recorded on the dive's recordings
-    rather than in its prose.
+    **Nothing is written when the absorbed dive had no notes.** A heading over an empty section is
+    noise in a field the diver owns, and the merge is recorded on the dive's recordings rather than
+    in its prose.
 
-    Truncated to the same `NOTES_MAX_LENGTH` every notes field carries, because two dives
-    each within the limit are not: without this the merged dive would be unreadable through
-    its own read schema, which validates the length.
+    Truncated to the same `NOTES_MAX_LENGTH` every notes field carries, because dives each within
+    the limit are not together: without this the merged dive would be unreadable through its own
+    read schema, which validates the length.
     """
     if not absorbed.strip():
         return survivor
@@ -162,78 +268,97 @@ def merged_notes(survivor: str, absorbed: str, *, dive_number: int) -> str:
     return joined[:NOTES_MAX_LENGTH]
 
 
+def by_side_pressures(
+    contributions: Sequence[Mapping[int, tuple[float | None, float | None]]],
+) -> dict[int, tuple[float, float | None]]:
+    """A folded tank's start pressure from the earliest record and its end from the latest, by the
+    surviving cylinder's index.
+
+    `contributions` is each record's dive's `(start, end)` for the surviving dive's cylinders it
+    pairs with, in the records' start order. The records run one after the other, so an earlier
+    one's end is the tank at a restart, not at the surface. Only a record with a start pressure
+    takes part, the pressures going as a pair, and a tank fewer than two records give one is left
+    as the fill leaves it; the latest end falls back to an earlier one's where it has none.
+    """
+    pressures: dict[int, tuple[float, float | None]] = {}
+    for index in sorted({index for contribution in contributions for index in contribution}):
+        readings = [
+            reading
+            for contribution in contributions
+            if (reading := contribution.get(index)) is not None and reading[0] is not None
+        ]
+        if len(readings) < 2:
+            continue
+        start = readings[0][0]
+        assert start is not None
+        ends = [end for _, end in readings if end is not None]
+        pressures[index] = (start, ends[-1] if ends else None)
+    return pressures
+
+
 # ---------------------------------------------------------------- persistence
 
 
-async def merge_dives(db: AsyncSession, *, first: DiveReadInternal, second: DiveReadInternal) -> MergedDives:
-    """Fold two of one diver's dives into one. Does **not** commit - the caller owns that.
+async def merge_dives(db: AsyncSession, dives: Sequence[DiveReadInternal]) -> MergedDives:
+    """Fold several of one diver's dives into one. Does **not** commit - the caller owns that, and
+    rolls back on a refusal, since the cylinders are rewritten before the last check runs.
 
-    Both dives must already have been resolved as the caller's own; nothing here re-checks
+    Every dive must already have been resolved as the caller's own; nothing here re-checks
     ownership, on `store_recording_file`'s terms.
 
-    Raises `DiveNotMergeableError` when either dive was entered by hand - a dive with no
-    recording has nothing this could fold, and Subsurface refuses the same pair in
-    `likely_same` - or when the surviving dive's own average depth would end up deeper than
-    the maximum the merged recordings actually reached.
+    Raises `DiveNotMergeableError` when any dive was entered by hand - a dive with no recording has
+    nothing this could fold, and Subsurface refuses the same pair in `likely_same` - or when the
+    surviving dive's own average depth would end up deeper than the maximum the merged recordings
+    actually reached.
     """
-    survivor, absorbed = (first, second) if _orders_first(first, second) else (second, first)
+    ordered = merge_order(dives)
+    survivor, absorbed = ordered[0], ordered[1:]
 
-    survivor_recordings = await _recordings(db, dive_id=survivor.id)
-    absorbed_recordings = await _recordings(db, dive_id=absorbed.id)
-    for dive, recordings in ((survivor, survivor_recordings), (absorbed, absorbed_recordings)):
-        if not recordings:
+    recordings = {dive.id: await _recordings(db, dive_id=dive.id) for dive in ordered}
+    for dive in ordered:
+        if not recordings[dive.id]:
             raise DiveNotMergeableError(
                 f"Dive {dive.dive_number} was entered by hand and has no dive-computer recording, so there is "
-                "nothing to merge. Merging folds two records of one dive together."
+                "nothing to merge. Merging folds a dive computer's records of one dive together."
             )
 
-    # **Before anything is written**, because the labels the absorbed half's pressure
-    # channels are stored under have to be rewritten as those channels move - and in the
-    # folded case they are rewritten *into* the surviving recording's own samples, where
-    # there would be no telling them apart afterwards. A merge is an arrival: the absorbed
-    # dive goes, so a cylinder it pairs fills the survivor's blanks rather than taking the
-    # values only it recorded with it.
-    survivor_mixtures = await get_mixtures_for_dive(db=db, dive_id=survivor.id)
-    absorbed_mixtures = await get_mixtures_for_dive(db=db, dive_id=absorbed.id)
-    mapping, cylinders = relabel_gas_numbers(absorbed_mixtures, survivor_mixtures, fill=True)
+    # **Before anything else is written**, because the labels an absorbed dive's pressure channels
+    # are stored under have to be rewritten as those channels move - and in a fold they are
+    # rewritten *into* a surviving recording's own samples, where there would be no telling them
+    # apart afterwards. A merge is an arrival: the absorbed dive goes, so a cylinder it pairs fills
+    # the survivor's blanks rather than taking the values only it recorded with it.
+    mappings, contributions = await _relabel_cylinders(db, survivor_id=survivor.id, absorbed=absorbed)
 
-    primary_survivor, primary_absorbed = survivor_recordings[0], absorbed_recordings[0]
-    folded = _folds(primary_survivor, primary_absorbed)
+    targets = plan_recordings(
+        survivor.id, recordings[survivor.id], [(dive.id, recordings[dive.id]) for dive in absorbed]
+    )
+    clock = _one_clock(ordered, recordings)
+    folds = [await _plan_fold(db, target, clock=clock, mappings=mappings) for target in targets if target.records]
+    primary_fold = next((fold for fold in folds if fold.recording_id == targets[0].recording.id), None)
 
-    fold: _Fold | None = None
-    if folded:
-        fold = await _plan_fold(db, survivor=primary_survivor, absorbed=primary_absorbed, mapping=mapping)
-        cylinders = _with_fold_pressures(
-            cylinders, absorbed_mixtures, survivor_mixtures, survivor_first=fold.survivor_first
-        )
-
-    moving = absorbed_recordings[1:] if folded else absorbed_recordings
     figures = dive_figures(
-        [
-            *(await _deepest(db, recordings=survivor_recordings, replacing=fold)),
-            *(await _deepest(db, recordings=moving)),
-        ],
-        folded=None if fold is None else fold.profile,
+        await _deepest(db, recordings=[target.recording for target in targets], folds=folds),
+        folded=None if primary_fold is None else primary_fold.profile,
     )
     _refuse_a_depth_the_dive_contradicts(survivor, figures)
 
-    if cylinders is not None:
-        await replace_mixtures_for_dive(
-            db=db,
-            dive_id=survivor.id,
-            mixtures=cylinders,
-            commit=False,
-            gear_item_ids=await vessel_ids_for_dive(db, cylinders, dive_id=survivor.id),
-        )
+    await _write_fold_pressures(
+        db, survivor_id=survivor.id, folds=folds, primary=primary_fold, contributions=contributions
+    )
 
-    if fold is not None:
+    appended = [target for target in targets if target.dive_id != survivor.id]
+    await _move_recordings(
+        db, [(target.recording, mappings[target.dive_id]) for target in appended], dive_id=survivor.id
+    )
+    for fold in folds:
         await _write_fold(db, fold, dive_id=survivor.id)
-    await _move_recordings(db, moving, dive_id=survivor.id, mapping=mapping)
-    await _move_links(db, from_dive_id=absorbed.id, to_dive_id=survivor.id, dive_number=absorbed.dive_number)
 
-    values: dict[str, object] = {
-        "notes": merged_notes(survivor.notes, absorbed.notes, dive_number=absorbed.dive_number)
-    }
+    notes = survivor.notes
+    for dive in absorbed:
+        await _move_links(db, from_dive_id=dive.id, to_dive_id=survivor.id, dive_number=dive.dive_number)
+        notes = merged_notes(notes, dive.notes, dive_number=dive.dive_number)
+
+    values: dict[str, object] = {"notes": notes}
     for column in ("submerged_time", "avg_depth", "max_depth"):
         if (value := getattr(figures, column)) is not None:
             values[column] = value
@@ -243,52 +368,41 @@ async def merge_dives(db: AsyncSession, *, first: DiveReadInternal, second: Dive
     # dive stays where the files give none.
     await derive_dive_fixes(db, dive_id=survivor.id, clear=False)
 
-    # The absorbed row keeps its uuid and names the dive it became part of, which is what an
+    # Each absorbed row keeps its uuid and names the dive it became part of, which is what an
     # import and the dive-computer list resolve that uuid to; every read still finds it deleted.
-    await db.execute(update(Dive).where(Dive.id == absorbed.id).values(merged_into_id=survivor.id))
-    await crud_dives.delete(db=db, uuid=absorbed.uuid, commit=False)
+    for dive in absorbed:
+        await db.execute(update(Dive).where(Dive.id == dive.id).values(merged_into_id=survivor.id))
+        await crud_dives.delete(db=db, uuid=dive.uuid, commit=False)
 
-    return MergedDives(survivor_id=survivor.id, survivor_uuid=survivor.uuid, removed_uuid=absorbed.uuid, folded=folded)
-
-
-def _orders_first(left: DiveReadInternal, right: DiveReadInternal) -> bool:
-    """Which of two dives is the earlier, and so the one that survives.
-
-    The *Clocks* rule, with the row id as the tie-break: two dives whose starts are equal on
-    the comparison clock have to resolve to the same survivor whichever order the request
-    named them in, or the same two uuids would merge two different ways.
-    """
-    if starts_before(left.start_time, left.utc_offset_minutes, right.start_time, right.utc_offset_minutes):
-        return True
-    if starts_before(right.start_time, right.utc_offset_minutes, left.start_time, left.utc_offset_minutes):
-        return False
-    return left.id < right.id
-
-
-def _folds(survivor: _Recording, absorbed: _Recording) -> bool:
-    """Whether these two primary recordings are one computer's two records of one dive.
-
-    The device test of `services/dive_recordings.py`, and **both starts**. The device half is
-    decision-grade on its own; the starts are what makes a fold expressible at all, since the
-    samples of one record are placed on the other's axis by the delta between the two starts
-    and there is no delta without them.
-
-    A same-device pair this cannot place on the clock takes the other branch and the two
-    recordings sit side by side on the surviving dive. That is the honest answer rather than a
-    refusal: nothing is lost, both records keep their own samples, and the diver can delete
-    whichever they do not want - where refusing would block a merge whose sites, gear, species,
-    people and notes are perfectly mergeable over a clock reading nobody can supply.
-    """
-    return same_device(survivor.device, absorbed.device) and (
-        survivor.start_time is not None and absorbed.start_time is not None
+    return MergedDives(
+        survivor_id=survivor.id, survivor_uuid=survivor.uuid, removed_uuids=tuple(dive.uuid for dive in absorbed)
     )
 
 
-# A fold's readouts that belong to one end of the dive: the earlier record has its start, the
-# later its end.
+def _one_clock(
+    ordered: Sequence[DiveReadInternal], recordings: Mapping[int, Sequence[MergeRecording]]
+) -> dict[int, float]:
+    """Every recording's start on one clock for the dives in hand, by recording id.
+
+    A recording with no start stands at its dive's, so it still decides whether the clock is one
+    of instants; it is never placed in a fold, which takes only records with a start.
+    """
+    placed = [
+        (recording.id, recording.start_time, recording.utc_offset_minutes)
+        if recording.start_time is not None
+        else (recording.id, dive.start_time, dive.utc_offset_minutes)
+        for dive in ordered
+        for recording in recordings[dive.id]
+    ]
+    seconds = seconds_on_one_clock([(start, offset) for _, start, offset in placed])
+    return {recording_id: position for (recording_id, _, _), position in zip(placed, seconds, strict=True)}
+
+
+# A fold's readouts that belong to one end of the dive: the earliest record has its start, the
+# latest its end.
 START_READOUTS = ("cns_start", "otu_start")
 END_READOUTS = ("cns_end", "otu_end")
-# What the absorbed record's row only fills on the surviving one: everything else a second file
+# What an absorbed record's row only fills on the surviving one: everything else a second file
 # of one recording fills through `fill_device_fields`, `fill_recording_settings` and
 # `fill_readouts`.
 _FILLED_COLUMNS = (
@@ -299,152 +413,209 @@ _FILLED_COLUMNS = (
     *(column for column in READOUT_COLUMNS if column not in (*START_READOUTS, *END_READOUTS)),
 )
 
+# One cylinder's `(start_pressure, end_pressure)` as a dive recorded it, by the index of the
+# surviving dive's cylinder it pairs with.
+type _Contribution = dict[int, tuple[float | None, float | None]]
 
-def _with_fold_pressures(
-    cylinders: list[DiveMixtureCreate] | None,
-    absorbed: Sequence[DiveMixtureRead],
-    survivor: Sequence[DiveMixtureRead],
-    *,
-    survivor_first: bool,
-) -> list[DiveMixtureCreate] | None:
-    """The dive's cylinders to write once a fold's tanks take their start and end pressures
-    by side (`fold_tank_pressures`), over what `relabel_gas_numbers` returned."""
-    pressures = fold_tank_pressures(absorbed, survivor, survivor_first=survivor_first)
-    if not pressures:
-        return cylinders
-    # `relabel_gas_numbers` lists the dive's own rows first, in their stored order.
-    rows = cylinders if cylinders is not None else [as_create(row) for row in survivor]
-    return [
-        *(row.model_copy(update=pressures.get(stored.id, {})) for row, stored in zip(rows, survivor, strict=False)),
-        *rows[len(survivor) :],
-    ]
+
+async def _relabel_cylinders(
+    db: AsyncSession, *, survivor_id: int, absorbed: Sequence[DiveReadInternal]
+) -> tuple[dict[int, dict[int, int]], dict[int, _Contribution]]:
+    """Carry each absorbed dive's cylinders onto the surviving dive's list, in the order the dives
+    are absorbed, and return each dive's label map and what it recorded of each cylinder.
+
+    Each dive meets the list as the dives before it left it, so a deco bottle the second dive
+    brought is the one the third dive's pairs with. The surviving dive's rows are only ever
+    appended to, and `get_mixtures_for_dive` reads them in saved order, so a cylinder's index in
+    the list names one tank from the first dive to the last - which is what the fold's by-side
+    pressures are keyed on.
+    """
+    stored = await get_mixtures_for_dive(db=db, dive_id=survivor_id)
+    contributions: dict[int, _Contribution] = {
+        survivor_id: {index: (row.start_pressure, row.end_pressure) for index, row in enumerate(stored)}
+    }
+    mappings: dict[int, dict[int, int]] = {survivor_id: {}}
+    for dive in absorbed:
+        incoming = await get_mixtures_for_dive(db=db, dive_id=dive.id)
+        mapping, cylinders = relabel_gas_numbers(incoming, stored, fill=True)
+        pairs, _ = pair_cylinders(incoming, stored)
+        contribution: _Contribution = {
+            stored.index(pair.row): (pair.incoming.start_pressure, pair.incoming.end_pressure)
+            for pair in pairs
+            if pair_may_fill(pair, trust_position=False)
+        }
+        if cylinders is not None:
+            await replace_mixtures_for_dive(
+                db=db,
+                dive_id=survivor_id,
+                mixtures=cylinders,
+                commit=False,
+                gear_item_ids=await vessel_ids_for_dive(db, cylinders, dive_id=survivor_id),
+            )
+            # A cylinder appended for this dive carries the values this dive recorded of it.
+            contribution |= {
+                index: (cylinders[index].start_pressure, cylinders[index].end_pressure)
+                for index in range(len(stored), len(cylinders))
+            }
+            stored = await get_mixtures_for_dive(db=db, dive_id=survivor_id)
+        mappings[dive.id] = mapping
+        contributions[dive.id] = contribution
+    return mappings, contributions
 
 
 @dataclass(frozen=True, slots=True)
 class _Fold:
-    """Two records of one computer, resolved onto one axis and ready to write."""
+    """One computer's records, resolved onto one axis and ready to write."""
 
-    # The recording that survives - always the surviving *dive's* primary, whichever of the
-    # two records started first.
+    # The recording that survives: the surviving dive's own, or one appended from an absorbed dive.
     recording_id: int
-    # The one whose files move onto it and whose row then goes.
-    absorbed_recording_id: int
-    # The start the merged samples are elapsed from: the earlier of the two records', which
-    # is not always the surviving dive's own, a diver's logged start and a computer's not
-    # being the same number.
+    # The records whose files move onto it and whose rows then go, in the order they arrived.
+    absorbed_recording_ids: tuple[int, ...]
+    # Every record's recording id, the surviving one's included, in arrival order and in start
+    # order; and each record's dive, in start order.
+    arrival_order: tuple[int, ...]
+    start_order: tuple[int, ...]
+    dives_in_start_order: tuple[int, ...]
+    # The start the folded samples are elapsed from: the earliest record's, which is not always
+    # the surviving recording's own.
     start_time: datetime
     utc_offset_minutes: int | None
     profile: NormalizedProfile | None
-    # Whether the surviving recording's record is the earlier one, which decides the side a
-    # start-of-dive and an end-of-dive value is taken from.
-    survivor_first: bool
 
 
-async def _plan_fold(db: AsyncSession, *, survivor: _Recording, absorbed: _Recording, mapping: dict[int, int]) -> _Fold:
-    """Put both records' samples on one axis, with the gap between them left as a gap.
+async def _plan_fold(
+    db: AsyncSession, target: MergeTarget, *, clock: Mapping[int, float], mappings: Mapping[int, Mapping[int, int]]
+) -> _Fold:
+    """Put every record's samples on one axis, with each gap between them left as a gap.
 
-    **The offset applied is the two recordings' start delta, never the two dives'.** A dive's
-    `start_time` is the diver's logbook entry and a recording's is the device's own stamp;
-    using the former would slide one half of the profile by whatever the diver typed.
+    **Each record is offset by its own start less the earliest record's start, on one clock**, never
+    by the dives' starts: a dive's `start_time` is the diver's logbook entry and a recording's is the
+    device's own stamp, and using the former would slide a piece of the profile by whatever the
+    diver typed. The records join in start order, so a diver who logged the pieces in any order
+    still gets samples that run forwards, and the surviving recording's own start moves back where
+    its record is not the earliest.
 
-    **The axis origin is the earlier of the two *records*, which need not belong to the
-    surviving dive.** The surviving dive is the one that started first by its own logged
-    clock, and a diver who logged the two halves in either order still gets samples that run
-    forwards: where the surviving dive's recording is the later of the two, it is that one's
-    samples that move and the surviving recording's own start moves back.
-
-    The absorbed half's cylinder labels are rewritten through `mapping` **before** the join,
-    because afterwards its pressure channels are indistinguishable from the survivor's own.
+    Each record's cylinder labels are rewritten through its dive's map **before** the join,
+    because afterwards its pressure channels are indistinguishable from the others'. The joined
+    samples are capped once, here, rather than once per record joined.
     """
-    survivor_start, absorbed_start = survivor.start_time, absorbed.start_time
-    if survivor_start is None or absorbed_start is None:  # pragma: no cover - `_folds` said otherwise
-        raise DiveNotMergeableError("Neither recording records when it started, so its samples cannot be placed.")
+    records = [(target.dive_id, target.recording), *target.records]
+    # Stable, so two records starting together keep the order they arrived in.
+    in_start_order = sorted(records, key=lambda record: clock[record[1].id])
+    origin = in_start_order[0][1]
 
-    offset = round(
-        delta_seconds(survivor_start, survivor.utc_offset_minutes, absorbed_start, absorbed.utc_offset_minutes)
-        * MILLISECONDS_PER_SECOND
-    )
-    survivor_first = not starts_before(
-        absorbed_start, absorbed.utc_offset_minutes, survivor_start, survivor.utc_offset_minutes
-    )
+    joined: NormalizedProfile | None = None
+    for dive_id, recording in in_start_order:
+        stored = await load_stored_profile(db, recording_id=recording.id)
+        profile = None if stored is None else apply_gas_mapping(stored.profile, dict(mappings[dive_id]))
+        if profile is not None:
+            offset = round((clock[recording.id] - clock[origin.id]) * MILLISECONDS_PER_SECOND)
+            profile = shift_profile(profile, offset)
+        joined = join_profiles(joined, profile)
 
-    survivor_stored = await load_stored_profile(db, recording_id=survivor.id)
-    absorbed_stored = await load_stored_profile(db, recording_id=absorbed.id)
-    survivor_profile = None if survivor_stored is None else survivor_stored.profile
-    absorbed_profile = None if absorbed_stored is None else apply_gas_mapping(absorbed_stored.profile, mapping)
-
-    if survivor_first:
-        earlier, later = survivor_profile, absorbed_profile
-        origin_start, origin_offset = survivor_start, survivor.utc_offset_minutes
-    else:
-        earlier, later = absorbed_profile, survivor_profile
-        origin_start, origin_offset = absorbed_start, absorbed.utc_offset_minutes
-
-    joined = join_profiles(earlier, None if later is None else shift_profile(later, offset))
+    assert origin.start_time is not None  # `plan_recordings` folds only records with a start
     return _Fold(
-        recording_id=survivor.id,
-        absorbed_recording_id=absorbed.id,
-        start_time=origin_start,
-        utc_offset_minutes=origin_offset,
+        recording_id=target.recording.id,
+        absorbed_recording_ids=tuple(recording.id for _, recording in target.records),
+        arrival_order=tuple(recording.id for _, recording in records),
+        start_order=tuple(recording.id for _, recording in in_start_order),
+        dives_in_start_order=tuple(dive_id for dive_id, _ in in_start_order),
+        start_time=origin.start_time,
+        utc_offset_minutes=origin.utc_offset_minutes,
         profile=attribute_and_cap(joined),
-        survivor_first=survivor_first,
+    )
+
+
+async def _write_fold_pressures(
+    db: AsyncSession,
+    *,
+    survivor_id: int,
+    folds: Sequence[_Fold],
+    primary: _Fold | None,
+    contributions: Mapping[int, _Contribution],
+) -> None:
+    """Give each folded tank its start pressure from the earliest record and its end from the
+    latest (`by_side_pressures`), over what the cylinders' fill left.
+
+    Where the folds of two computers both give one cylinder its pressures, the primary recording's
+    fold's stand, as the dive's figures follow it: it is applied last.
+    """
+    stored = await get_mixtures_for_dive(db=db, dive_id=survivor_id)
+    pressures: dict[int, tuple[float, float | None]] = {}
+    for fold in sorted(folds, key=lambda fold: fold is primary):
+        dives = list(dict.fromkeys(fold.dives_in_start_order))
+        pressures |= by_side_pressures([contributions[dive_id] for dive_id in dives])
+
+    changes = {
+        index: {"start_pressure": start, "end_pressure": end}
+        for index, (start, end) in pressures.items()
+        if index < len(stored)
+        and (stored[index].start_pressure, stored[index].end_pressure) != (start, end)
+        and fill_is_storable(stored[index], {"start_pressure": start, "end_pressure": end})
+    }
+    if not changes:
+        return
+    cylinders = [as_create(row).model_copy(update=changes.get(index, {})) for index, row in enumerate(stored)]
+    await replace_mixtures_for_dive(
+        db=db,
+        dive_id=survivor_id,
+        mixtures=cylinders,
+        commit=False,
+        gear_item_ids=await vessel_ids_for_dive(db, cylinders, dive_id=survivor_id),
     )
 
 
 async def _write_fold(db: AsyncSession, fold: _Fold, *, dive_id: int) -> None:
-    """Land the folded record: its files, its samples, its start and its gate figures.
+    """Land a folded recording: its files, its samples, its start and its gate figures.
 
-    **The absorbed recording's files move rather than going with its row**, which is the
-    point of keeping them: nothing on this instance can re-derive folded samples, so the
-    files either half held are the only evidence left of what the computer wrote, and they
-    stay downloadable. The row itself is then deleted directly rather than through
-    `delete_recording` - that one reads the storage keys first and unlinks the blobs after
-    the commit, which is exactly the wrong thing for bytes that just moved.
+    **The absorbed records' files move rather than going with their rows**, which is the point of
+    keeping them: nothing on this instance can re-derive folded samples, so the files each record
+    held are the only evidence left of what the computer wrote, and they stay downloadable. The
+    rows themselves are then deleted directly rather than through `delete_recording` - that one
+    reads the storage keys first and unlinks the blobs after the commit, which is exactly the wrong
+    thing for bytes that just moved. Their profiles go with them, by the foreign key's cascade.
 
-    **The surviving recording's own `duration` and `max_depth` are recomputed from the merged
+    **The surviving recording's own `duration` and `max_depth` are recomputed from the folded
     profile.** They are the columns the match gates compare, and after a fold the recording
-    describes both records; leaving them at the surviving half's figures would have every
-    later gate comparing an incoming file against half a dive. The column is seconds, so the
-    span is divided into it.
+    describes every record; leaving them at one record's figures would have every later gate
+    comparing an incoming file against part of a dive. The column is seconds, so the span is
+    divided into it.
 
-    **The absorbed recording's device, settings and surface pressure fill the surviving one's
-    blanks** before its row goes, on the rule every second record of one recording follows:
-    fill, never overwrite. The gradient factors fill per column and still land whole, since
-    each row stores the pair whole or not at all. **The CNS and OTU readouts are taken by
-    side instead**: the records run one after the other, so the dive starts on the earlier
-    record's and ends on the later's, each falling back to the other's where it has none.
+    **The absorbed records' device, settings and surface pressure fill the surviving one's
+    blanks**, in the order they arrived, on the rule every second record of one recording follows:
+    fill, never overwrite. The gradient factors fill per column and still land whole, since each
+    row stores the pair whole or not at all. **The CNS and OTU readouts are taken by side
+    instead**: the records run one after the other, so the dive starts on the earliest record's
+    and ends on the latest's that has one.
     """
+    columns = (*_FILLED_COLUMNS, *START_READOUTS, *END_READOUTS)
+    rows = {
+        row.id: row
+        for row in await db.execute(
+            select(DiveRecording.id, *(getattr(DiveRecording, column) for column in columns)).where(
+                DiveRecording.id.in_(fold.arrival_order)
+            )
+        )
+    }
+    values: dict[str, object] = {}
+    for column in _FILLED_COLUMNS:
+        values[column] = _first(getattr(rows[recording_id], column) for recording_id in fold.arrival_order)
+    for column in START_READOUTS:
+        values[column] = _first(getattr(rows[recording_id], column) for recording_id in fold.start_order)
+    for column in END_READOUTS:
+        values[column] = _first(getattr(rows[recording_id], column) for recording_id in reversed(fold.start_order))
+
     await db.execute(
         update(DiveFile)
-        .where(DiveFile.recording_id == fold.absorbed_recording_id)
+        .where(DiveFile.recording_id.in_(fold.absorbed_recording_ids))
         .values(recording_id=fold.recording_id, dive_id=dive_id)
     )
-    absorbed = aliased(DiveRecording)
-    earlier, later = (DiveRecording, absorbed) if fold.survivor_first else (absorbed, DiveRecording)
-    values = {
-        getattr(DiveRecording, column): func.coalesce(getattr(DiveRecording, column), getattr(absorbed, column))
-        for column in _FILLED_COLUMNS
-    }
-    values |= {
-        getattr(DiveRecording, column): func.coalesce(getattr(earlier, column), getattr(later, column))
-        for column in START_READOUTS
-    }
-    values |= {
-        getattr(DiveRecording, column): func.coalesce(getattr(later, column), getattr(earlier, column))
-        for column in END_READOUTS
-    }
-    await db.execute(
-        update(DiveRecording)
-        .where(DiveRecording.id == fold.recording_id, absorbed.id == fold.absorbed_recording_id)
-        .values(values)
-    )
-    await db.execute(delete(DiveRecording).where(DiveRecording.id == fold.absorbed_recording_id))
+    await db.execute(delete(DiveRecording).where(DiveRecording.id.in_(fold.absorbed_recording_ids)))
 
     if fold.profile is None:
-        # Neither half recorded a sample, so there is nothing folded to protect and the
-        # recording's profile is once again whatever its files yield - which is what the
-        # backfill will work out. Any stored row goes, rather than being left describing one
-        # of the two records.
+        # No record held a sample, so there is nothing folded to protect and the recording's
+        # profile is once again whatever its files yield - which is what the backfill will work
+        # out. Any stored row goes, rather than being left describing one of the records.
         await delete_profile_for_recording(db, recording_id=fold.recording_id, commit=False)
     else:
         await store_profile(
@@ -463,6 +634,7 @@ async def _write_fold(db: AsyncSession, fold: _Fold, *, dive_id: int) -> None:
         update(DiveRecording)
         .where(DiveRecording.id == fold.recording_id)
         .values(
+            **values,
             start_time=fold.start_time,
             utc_offset_minutes=fold.utc_offset_minutes,
             duration=None if fold.profile is None else round(fold.profile.duration / MILLISECONDS_PER_SECOND),
@@ -471,21 +643,27 @@ async def _write_fold(db: AsyncSession, fold: _Fold, *, dive_id: int) -> None:
     )
 
 
+def _first(values: Iterable[object]) -> object:
+    """The first of `values` that is not `None`."""
+    return next((value for value in values if value is not None), None)
+
+
 async def _move_recordings(
-    db: AsyncSession, recordings: Sequence[_Recording], *, dive_id: int, mapping: dict[int, int]
+    db: AsyncSession, recordings: Sequence[tuple[MergeRecording, Mapping[int, int]]], *, dive_id: int
 ) -> None:
     """Re-point whole recordings at the surviving dive, appended after its last.
 
     Their samples are untouched and unshifted: a recording's `times` are elapsed from its own
     start, which moves with it, so the only thing that changes is which dive the row belongs
-    to. What *does* change is the labelling - a second computer numbers its tanks its own way,
-    and those numbers now have to mean the surviving dive's cylinders.
+    to. What *does* change is the labelling - another computer numbers its tanks its own way,
+    and those numbers now have to mean the surviving dive's cylinders, through the map of the
+    dive each recording came from.
 
     `dive_id` is denormalized onto `dive_file` and `dive_profile` as a read key, so both
     follow. Nothing here touches `user_id`: a merge is within one account by construction.
     """
     ordinal = await next_ordinal(db, dive_id=dive_id)
-    for position, recording in enumerate(recordings):
+    for position, (recording, mapping) in enumerate(recordings):
         await db.execute(
             update(DiveRecording)
             .where(DiveRecording.id == recording.id)
@@ -496,18 +674,18 @@ async def _move_recordings(
         if mapping:
             stored = await load_stored_profile(db, recording_id=recording.id)
             if stored is not None:
-                remapped = apply_gas_mapping(stored.profile, mapping)
+                remapped = apply_gas_mapping(stored.profile, dict(mapping))
                 if remapped is not None:
                     await replace_profile_samples(db, recording_id=recording.id, profile=remapped)
 
 
 async def _move_links(db: AsyncSession, *, from_dive_id: int, to_dive_id: int, dive_number: int) -> None:
-    """Carry the other dive's sites, gear, sightings, people and tags across, skipping what is
+    """Carry an absorbed dive's sites, gear, sightings, people and tags across, skipping what is
     already there - a person on both dives keeps the surviving dive's role, and a species on
     both keeps the surviving dive's sighting, which `_fold_sightings` completes first.
 
     One statement per table, because each carries a `(dive_id, x_id)` uniqueness constraint
-    and the two dives may name the same site or the same wing: the rows that would collide are
+    and both dives may name the same site or the same wing: the rows that would collide are
     left where they are and go down with the dive, and the rest are re-pointed and appended
     after the surviving dive's own. Deleting the collisions instead would buy nothing - the
     dive they belong to is about to be deleted.
@@ -545,7 +723,7 @@ async def _fold_sightings(db: AsyncSession, *, from_dive_id: int, to_dive_id: in
     """Complete each sighting both dives record from the other dive's, before it is left behind.
 
     Two records of one dive counted the same animals, so the surviving dive's quantity stands
-    rather than the two being summed - its count or its band, whichever it carries - and only a
+    rather than the counts being summed - its count or its band, whichever it carries - and only a
     sighting carrying neither takes the other's, as the absorbed recording's readouts fill the
     surviving one's blanks. The other's note joins under its dive's number, as the dives' own
     notes do (`merged_notes`).
@@ -598,7 +776,7 @@ def _refuse_a_depth_the_dive_contradicts(dive: DiveReadInternal, figures: DiveFi
     `ck_dive_avg_depth_within_max` would otherwise refuse the write from inside the
     transaction, and an `IntegrityError` there is a 500 rather than anything a diver can act
     on. An average the merge derives is a mean of the very samples the maximum is read from,
-    so only one the dive keeps can disagree - one typed deeper than either recording ever
+    so only one the dive keeps can disagree - one typed deeper than any recording ever
     went - and the number to change is that one, which is the diver's, on a form they can
     reach, and not this route's to silently drop.
     """
@@ -612,7 +790,7 @@ def _refuse_a_depth_the_dive_contradicts(dive: DiveReadInternal, figures: DiveFi
     )
 
 
-async def _recordings(db: AsyncSession, *, dive_id: int) -> list[_Recording]:
+async def _recordings(db: AsyncSession, *, dive_id: int) -> list[MergeRecording]:
     """One dive's recordings in ordinal order, with what the gates compare devices on.
 
     Explicit columns rather than entities, on this layer's standing discipline: what a
@@ -633,7 +811,7 @@ async def _recordings(db: AsyncSession, *, dive_id: int) -> list[_Recording]:
         .order_by(DiveRecording.ordinal)
     )
     return [
-        _Recording(
+        MergeRecording(
             id=row.id,
             ordinal=row.ordinal,
             start_time=row.start_time,
@@ -650,23 +828,25 @@ async def _recordings(db: AsyncSession, *, dive_id: int) -> list[_Recording]:
 
 
 async def _deepest(
-    db: AsyncSession, *, recordings: Sequence[_Recording], replacing: _Fold | None = None
+    db: AsyncSession, *, recordings: Sequence[MergeRecording], folds: Sequence[_Fold]
 ) -> list[int | None]:
     """Each of these recordings' deepest sample in centimetres, for `dive_figures`.
 
-    `replacing` is the fold, whose recording is about to stop describing what it describes
-    now: its depth is taken from the merged profile in hand rather than from the row, because
-    the row has not been written yet and the figures are checked before anything is.
+    A folded recording is about to stop describing what it describes now: its depth is taken
+    from the folded profile in hand rather than from the row, because the row has not been
+    written yet and the figures are checked before anything is.
     """
     stmt = select(DiveProfile.recording_id, DiveProfile.max_depth_cm).where(
         DiveProfile.recording_id.in_({recording.id for recording in recordings})
     )
     stored = {row.recording_id: row.max_depth_cm for row in await db.execute(stmt)}
+    folded = {fold.recording_id: fold.profile for fold in folds}
 
     deepest: list[int | None] = []
     for recording in recordings:
-        if replacing is not None and recording.id == replacing.recording_id:
-            depths = replacing.profile.depth.v if replacing.profile is not None and replacing.profile.depth else []
+        if recording.id in folded:
+            profile = folded[recording.id]
+            depths = profile.depth.v if profile is not None and profile.depth else []
             deepest.append(max(depths) if depths else None)
         else:
             deepest.append(stored.get(recording.id))

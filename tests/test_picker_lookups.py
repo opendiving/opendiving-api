@@ -154,7 +154,7 @@ class TestEveryDiveWriteDropsTheContactAndCourseLookups:
             "_read_logged_dive",
             "patch_dive",
             "erase_dive",
-            "merge_two_dives",
+            "merge_dives",
         }
         assert {name for name, calls in routes.items() if "_read_logged_dive" in calls} == {
             "write_dive",

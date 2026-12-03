@@ -25,7 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from src.app.api.v1 import dives as dives_module
-from src.app.api.v1.dives import _cached_read_dive, merge_two_dives
+from src.app.api.v1.dives import _cached_read_dive, merge_dives
 from src.app.core.exceptions.http_exceptions import NotFoundException, UnprocessableEntityException
 from src.app.core.security import create_dive_file_token
 from src.app.models.dive import Dive
@@ -157,10 +157,10 @@ async def _attach(db: AsyncSession, diver: User, dive: Dive, content: bytes, *, 
     )
 
 
-async def _merge(db: AsyncSession, diver: User, first: Dive, second: Dive) -> Any:
-    return await merge_two_dives(
+async def _merge(db: AsyncSession, diver: User, *dives: Dive) -> Any:
+    return await merge_dives(
         request=Mock(),
-        values=DiveMergeRequest(dive_uuids=[first.uuid, second.uuid]),
+        values=DiveMergeRequest(dive_uuids=[dive.uuid for dive in dives]),
         current_user={"id": diver.id, "uuid": diver.uuid, "is_superuser": False},
         db=db,
     )
@@ -250,8 +250,7 @@ class TestOneComputersTwoRecordsFoldIntoOne:
 
         result = await _merge(async_db, diver, first, second)
 
-        assert result.folded is True
-        assert result.removed_dive_uuid == second.uuid
+        assert result.removed_dive_uuids == [second.uuid]
         assert [row.ordinal for row in await _recordings(async_db, first)] == [0]
 
     @pytest.mark.asyncio
@@ -520,7 +519,7 @@ class TestOneComputersTwoRecordsFoldIntoOne:
         result = await _merge(async_db, diver, second, first)
 
         assert result.dive.uuid == first.uuid
-        assert result.removed_dive_uuid == second.uuid
+        assert result.removed_dive_uuids == [second.uuid]
 
 
 class TestTwoDifferentComputers:
@@ -543,7 +542,7 @@ class TestTwoDifferentComputers:
 
         result = await _merge(async_db, diver, first, second)
 
-        assert result.folded is False
+        assert len(result.dive.recordings) == 2
         recordings = await _recordings(async_db, first)
         assert [row.ordinal for row in recordings] == [0, 1]
         assert [row.device_serial for row in recordings] == ["253810000400", "D9772626"]
@@ -1216,7 +1215,7 @@ class TestASameDeviceParedWithNoStartToPlaceIt:
 
         result = await _merge(async_db, diver, first, second)
 
-        assert result.folded is False
+        assert len(result.dive.recordings) == 2
         assert [row.ordinal for row in await _recordings(async_db, first)] == [0, 1]
 
 

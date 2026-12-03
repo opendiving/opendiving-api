@@ -1082,7 +1082,7 @@ class TestAppliedAsReviewed:
         assert (str(survivor.uuid) in reviewed) is with_the_survivor
         first = await _internal(async_db, survivor.id)
         second = await _internal(async_db, reviewed_id)
-        await merge_dives(async_db, first=first, second=second)
+        await merge_dives(async_db, [first, second])
         await async_db.commit()
         return review, survivor, reviewed_id
 

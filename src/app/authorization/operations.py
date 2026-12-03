@@ -165,7 +165,9 @@ OPERATIONS = (
     Operation("patch_dive", "PATCH", "/api/v1/dive/{uuid}", ("dives:write",)),
     Operation("erase_dive", "DELETE", "/api/v1/dive/{uuid}", ("dives:delete",)),
     Operation("read_dive_neighbors", "GET", "/api/v1/dive/{uuid}/neighbors", ("dives:read",)),
-    Operation("merge_two_dives", "POST", "/api/v1/dives/merge", ("dives:write", "dives:delete")),
+    Operation("read_dive_merge_candidates", "GET", "/api/v1/dive/{uuid}/merge-candidates", ("dives:read",)),
+    Operation("keep_dives_separate", "POST", "/api/v1/dive/{uuid}/keep-separate", ("dives:write",)),
+    Operation("merge_dives", "POST", "/api/v1/dives/merge", ("dives:write", "dives:delete")),
     Operation("write_dive_recording", "POST", "/api/v1/dive/{uuid}/recordings", ("dives:write", "files:write")),
     Operation(
         "read_dive_file", "GET", "/api/v1/dive/{uuid}/file/{fid}", ("dives:read", "files:read"), result_kind="file"

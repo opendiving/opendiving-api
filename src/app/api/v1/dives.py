@@ -74,6 +74,7 @@ from ...schemas.dive import (
     DiveCreateRequest,
     DiveListItem,
     DiveListSort,
+    DiveMergeCandidates,
     DiveMergeRequest,
     DiveMergeResult,
     DiveNeighbors,
@@ -99,6 +100,7 @@ from ...schemas.lookup import LookupUntil, lookup_bound
 from ...schemas.parsed_dive import ParsedDevice, ParsedDiveMatch, ParsedDiveResponse, ParsedDiveSchema
 from ...schemas.person import PERSON_NOT_FOUND
 from ...schemas.tag import TAG_NOT_FOUND
+from ...services import dive_merge
 from ...services.cache_invalidation import (
     invalidate_contact_caches,
     invalidate_course_caches,
@@ -128,7 +130,8 @@ from ...services.dive_files import (
     store_recording_file,
 )
 from ...services.dive_list_items import to_dive_list_items
-from ...services.dive_merge import DiveNotMergeableError, merge_dives
+from ...services.dive_merge import DiveNotMergeableError
+from ...services.dive_merge_candidates import find_merge_candidates, keep_separate
 from ...services.dive_neighbors import find_dive_neighbors
 from ...services.dive_numbering import renumber_dives, suggest_dive_number, summarize_numbering
 from ...services.dive_profiles import (
@@ -1418,55 +1421,136 @@ async def erase_dive(
     return {"message": "Dive deleted"}
 
 
+# Keyed `user_{id}_dives:merge_candidates:{uuid}`, under the list prefix for the neighbours'
+# reason: the answer is about a dive's place among the others, so any write to any of the
+# owner's dives can move it, and `invalidate_dive_caches()` sweeps exactly that prefix on every
+# one. Same authorization caveat as every `@cache`d helper here.
+@cache(key_prefix="user_{user_id}_dives:merge_candidates", resource_id_name="uuid", resource_id_type=uuid_pkg.UUID)
+async def _cached_read_dive_merge_candidates(
+    request: Request, user_id: int, uuid: uuid_pkg.UUID, dive_id: int, db: AsyncSession
+) -> DiveMergeCandidates:
+    """Fetches (and caches) the dives a merge of one dive is offered over. `uuid` keys the
+    cache; the query runs off the id the route already resolved."""
+    return await find_merge_candidates(db, user_id=user_id, dive_id=dive_id)
+
+
+@router.get("/dive/{uuid}/merge-candidates", response_model=DiveMergeCandidates)
+async def read_dive_merge_candidates(
+    request: Request,
+    uuid: uuid_pkg.UUID,
+    current_user: Annotated[dict, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(async_get_db)],
+) -> DiveMergeCandidates:
+    """Return the dives a merge of this dive is offered over, and which are likely one dive.
+
+    A dive computer ends a dive once its diver has been at the surface for a while, so a dive
+    with time at the surface reaches the log as several. `dives` is the run of the caller's dives
+    holding this one, earliest first, this dive's own row among them: every dive with less than
+    an hour at the surface between it and the dives before it. Only dives with a dive-computer
+    recording are listed or end a run; a dive entered by hand has an empty list. A run longer
+    than 100 dives is cut to the 100 nearest this one.
+
+    Each row carries what `GET /dive/{uuid}/neighbors` gives a neighbour, the surface time before
+    it, its place on one time axis the rows share, and the device and depth outline a
+    `GET /dives` row draws. Times are measured between the dives' recordings, on the instants
+    they record where every recording records a UTC offset and on their wall clocks where any
+    does not.
+
+    `likely_same_dive` marks the dives likely the same dive as this one: no more than 20 minutes
+    at the surface between each and the one before, with a freedive never one of several.
+    `merge_suggested` is true where at least two rows are, until `POST /dive/{uuid}/keep-separate`
+    is called on this dive.
+
+    The answer is cached, and any write to any of the caller's dives drops it. A dive that does
+    not exist and one that belongs to another account are the same 404, exactly as
+    `GET /dive/{uuid}`.
+    """
+    dive = await _get_owned_dive(db, uuid, current_user)
+
+    return await _cached_read_dive_merge_candidates(
+        request, user_id=current_user["id"], uuid=uuid, dive_id=dive.id, db=db
+    )
+
+
+@router.post("/dive/{uuid}/keep-separate", response_model=DiveMergeCandidates)
+async def keep_dives_separate(
+    request: Request,
+    uuid: uuid_pkg.UUID,
+    current_user: Annotated[dict, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(async_get_db)],
+) -> DiveMergeCandidates:
+    """Stop suggesting that this dive and the dives likely the same dive be merged.
+
+    Records the time on this dive and on every dive `GET /dive/{uuid}/merge-candidates` marks
+    `likely_same_dive`, and answers that read as it now stands, its `merge_suggested` false.
+    Nothing clears it: a dive that arrives later beside them is not kept separate, so its own
+    read suggests the merge again. The rows listed and `likely_same_dive` do not change, and the
+    dives can still be merged. Calling it again succeeds and changes no answer.
+
+    404 when the dive does not exist or belongs to another account, exactly as `GET /dive/{uuid}`.
+    """
+    dive = await _get_owned_dive(db, uuid, current_user)
+    owner_id = dive.user_id
+
+    await keep_separate(db, user_id=owner_id, dive_id=dive.id)
+    await db.commit()
+    await invalidate_dive_caches(owner_id)
+
+    return await _cached_read_dive_merge_candidates(request, user_id=owner_id, uuid=uuid, dive_id=dive.id, db=db)
+
+
 @router.post("/dives/merge", response_model=DiveMergeResult)
-async def merge_two_dives(
+async def merge_dives(
     request: Request,
     values: DiveMergeRequest,
     current_user: Annotated[dict, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(async_get_db)],
 ) -> DiveMergeResult:
-    """Fold two of your dives into one. **Not reversible.**
+    """Fold several of your dives into one. **Not reversible.**
 
-    For a computer that shut down mid-dive and logged the dive twice. The two records come
-    into the app as two dives - import never folds one computer's two records of one dive -
-    so merging them is the diver's call.
+    For a dive a dive computer logged in pieces: it ends a dive once its diver has been at the
+    surface for a while, or when it shuts down, and import never folds one computer's records of
+    one dive. Merging them is the diver's call. From 2 to 100 dives, in any order.
 
-    **The earlier dive survives**, by the clock rule import matching uses: by instant where
-    both dives record a UTC offset, by wall clock where either does not. The other dive's
-    recordings, files, sites, gear, species, people, tags and notes move onto it, and its
-    cylinders fill the blanks of the ones the two dives share and join the list where this
-    one lacks them; the dive itself is deleted, no read finds it again and nothing here can be
-    undone. Its uuid is the surviving dive's to an import and to `POST /dive-computers/known-dives`:
-    a file or a document of the merged-away dive adds no dive.
+    **The earliest dive survives**, by the clock rule import matching uses: by instant where every
+    dive records a UTC offset, by wall clock where any does not. The others are absorbed in that
+    order. Each one's recordings, files, sites, gear, species, people, tags and notes move onto
+    the surviving dive, its notes under a heading naming its number, and its cylinders fill the
+    blanks of the ones the dives share and join the list where the surviving dive lacks them;
+    the dive itself is deleted, no read finds it again and nothing here can be undone. Its uuid
+    is the surviving dive's to an import and to `POST /dive-computers/known-dives`: a file or a
+    document of a merged-away dive adds no dive.
 
-    **What happens to the recordings depends on whether one computer or two recorded the
-    dive.** The same computer's two records fold into a single recording: the later record's
-    samples are offset onto the earlier record's clock by the delta between the two
-    *recordings'* starts - never the two dives' - and the stretch where the computer was off
-    stays an empty stretch, with no surface samples invented to bridge it. Whatever files
-    either record kept stay downloadable on the one recording, and the folded samples are
-    marked as a merge: nothing on this server can produce them again from those files.
-    Two *different* computers were both recording throughout, so their recordings are simply
-    appended side by side, the surviving dive's first. A fold's two records run one after the
-    other, so the dive starts on the earlier record's CNS, OTU, tank pressure and position and
-    ends on the later record's, whichever dive held them.
+    **Each recording that arrives folds into the surviving dive's recording of the same
+    computer, or is appended.** One computer's records fold into a single recording: each
+    record's samples are offset by the delta between its own start and the earliest record's -
+    the *recordings'* starts, never the dives' - and every stretch where the computer was off
+    stays an empty stretch, with no surface samples invented to bridge it. Whatever files the
+    records kept stay downloadable on the one recording, and the folded samples are marked as a
+    merge: nothing on this server can produce them again from those files. A recording of a
+    computer the surviving dive holds no recording of, or one with no start to place it by, is
+    appended after the others, so a dive worn on two computers ends with a recording for each.
+    The surviving dive's primary recording stays first. A fold's records run one after the
+    other, so it starts on the earliest record's CNS, OTU and tank pressures and ends on the
+    latest's; where two computers' folds give one tank its pressures, the primary recording's
+    stand.
 
-    A fold gives the surviving dive the time in the water and the average depth its folded
-    samples hold, the stretch the computer was off counting only when it went off in the
-    water; recordings side by side leave both as the surviving dive had them. Either way its
-    maximum depth is the deepest any of its recordings reached, and a second computer's
-    cylinder numbering is mapped onto this dive's own list.
+    Where its primary recording took part in a fold, the surviving dive takes the time in the
+    water and the average depth those folded samples hold, a stretch the computer was off
+    counting only when it went off in the water; otherwise both stand as the surviving dive had
+    them. Either way its maximum depth is the deepest any of its recordings reached, and another
+    computer's cylinder numbering is mapped onto this dive's own list.
 
-    404 when either uuid is not a live dive of yours, exactly as for a dive that does not
-    exist. 422 when the two are the same dive, when either was entered by hand and has no
-    recording to fold, or when the surviving dive's average depth is deeper than anything
-    the merged recordings actually reached.
+    404 when any uuid is not a live dive of yours, exactly as for a dive that does not exist. 422
+    when fewer than 2 or more than 100 uuids are given or one is given twice, when any dive was
+    entered by hand and has no recording to fold, or when the surviving dive's average depth is
+    deeper than anything the merged recordings actually reached. A refused request changes
+    nothing.
     """
-    first = await _get_owned_dive(db, values.dive_uuids[0], current_user)
-    second = await _get_owned_dive(db, values.dive_uuids[1], current_user)
+    dives = [await _get_owned_dive(db, uuid, current_user) for uuid in values.dive_uuids]
 
     try:
-        merged = await merge_dives(db, first=first, second=second)
+        merged = await dive_merge.merge_dives(db, dives)
     except DiveNotMergeableError as exc:
         await db.rollback()
         raise UnprocessableEntityException(str(exc)) from exc
@@ -1476,15 +1560,14 @@ async def merge_two_dives(
 
     await db.commit()
 
-    owner_id = first.user_id
+    owner_id = dives[0].user_id
     await _after_dive_write(db, owner_id)
 
     return DiveMergeResult(
         dive=await _cached_read_dive(
             request, user_id=owner_id, uuid=merged.survivor_uuid, owner_uuid=current_user["uuid"], db=db
         ),
-        removed_dive_uuid=merged.removed_uuid,
-        folded=merged.folded,
+        removed_dive_uuids=list(merged.removed_uuids),
     )
 
 

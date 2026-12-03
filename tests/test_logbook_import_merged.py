@@ -99,7 +99,7 @@ def _reading(start: str, device: dict[str, Any] | None = None) -> dict[str, Any]
 async def _merged(async_db: AsyncSession, db: Session, diver: User) -> tuple[Dive, Dive]:
     first, second = await _two_halves(async_db, db, diver)
     result = await _merge(async_db, diver, first, second)
-    assert result.folded is True
+    assert len(result.dive.recordings) == 1
     return first, second
 
 
@@ -286,7 +286,7 @@ class TestTwoComputersMerged:
         await _attach(async_db, diver, first, mine, filename="mine.json")
         await _attach(async_db, diver, second, theirs, filename="theirs.json")
         result = await _merge(async_db, diver, first, second)
-        assert result.folded is False
+        assert len(result.dive.recordings) == 2
 
         by_file = await _import(async_db, diver, [("theirs.json", theirs)])
         by_uuid = await _import(

@@ -298,6 +298,23 @@ def starts_before(
     return wall_clock(left_start, left_offset) < wall_clock(right_start, right_offset)
 
 
+def seconds_on_one_clock(starts: Sequence[tuple[datetime, int | None]]) -> list[float]:
+    """Each start's place on one clock shared by all of them, in seconds from the earliest.
+
+    `signed_delta_seconds`' rule taken over every start at once rather than over a pair:
+    instants where every start records an offset, wall clocks where any does not. Pairwise,
+    three starts of which one has no offset could be ordered three ways round, an instant
+    difference between two of them disagreeing with the wall-clock difference each has with
+    the third; on one clock every start has one place.
+    """
+    if not starts:
+        return []
+    instants = all(offset is not None for _, offset in starts)
+    clock = [start if instants else wall_clock(start, offset) for start, offset in starts]
+    origin = min(clock)
+    return [(moment - origin).total_seconds() for moment in clock]
+
+
 @dataclass(frozen=True, slots=True)
 class RecordingFacts:
     """One side of a match: what it was recorded by, when, and the two figures the strict

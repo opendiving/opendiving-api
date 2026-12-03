@@ -1169,16 +1169,19 @@ class DiveListSort(StrEnum):
     RATING = "rating"
 
 
+# How many dives one merge takes, and how many rows `GET /dive/{uuid}/merge-candidates` lists: a
+# merge rewrites every dive it is given, so the request is bounded, and a run of dives no more than
+# an hour apart is never longer in a real log.
+MERGE_MAX_DIVES = 100
+
+
 class DiveMergeRequest(BaseModel):
-    """The two dives to fold into one.
+    """The dives to fold into one.
 
-    **A list rather than two named fields, because the two are symmetric inputs.** Which one
-    survives is the server's answer, not the caller's - the earlier dive by the clock rule
-    the match gates already use - and naming one of them `uuid` and the other `other_uuid`
-    would imply an asymmetry the operation does not have. The response says which survived.
-
-    Exactly two, because merging three is three decisions about which pair folds first and a
-    diver who wants that can merge twice.
+    **A list rather than named fields, because the dives are symmetric inputs.** Which one
+    survives is the server's answer, not the caller's - the earliest dive by the clock rule the
+    match gates already use - and naming one of them `uuid` and the others `other_uuids` would
+    imply an asymmetry the operation does not have. The response says which survived.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -1187,50 +1190,42 @@ class DiveMergeRequest(BaseModel):
         list[uuid_pkg.UUID],
         Field(
             min_length=2,
-            max_length=2,
-            description="The two dives to merge, in any order. Both must be the caller's own and both must have a "
-            "dive-computer recording.",
+            max_length=MERGE_MAX_DIVES,
+            description=f"The dives to merge, 2 to {MERGE_MAX_DIVES} of them, in any order and none twice. Each "
+            "must be the caller's own and must have a dive-computer recording.",
         ),
     ]
 
     @model_validator(mode="after")
-    def _two_different_dives(self) -> Self:
+    def _different_dives(self) -> Self:
         """One uuid twice is a request that would soft-delete the dive it just merged into."""
-        if self.dive_uuids[0] == self.dive_uuids[1]:
+        if len(set(self.dive_uuids)) != len(self.dive_uuids):
             raise ValueError("A dive cannot be merged with itself.")
         return self
 
 
 class DiveMergeResult(BaseModel):
-    """What the merge produced: the dive that survived, and the uuid no read finds again."""
+    """What the merge produced: the dive that survived, and the uuids no read finds again."""
 
     dive: Annotated[
         DiveReadWithMixtures,
         Field(description="The surviving dive, read back whole - its recordings, cylinders and figures as merged"),
     ]
-    removed_dive_uuid: Annotated[
-        uuid_pkg.UUID,
+    removed_dive_uuids: Annotated[
+        list[uuid_pkg.UUID],
         Field(
-            description="The dive that was merged away. It is soft-deleted and **not recoverable through the API**: "
-            "its recordings, files, cylinders, sites, gear, species, people, tags and notes are now the surviving "
-            "dive's."
-        ),
-    ]
-    folded: Annotated[
-        bool,
-        Field(
-            description="True when the two dives turned out to be one computer's two records of one dive and were "
-            "folded into a single recording, samples and all. False when they were two different computers - or a "
-            "pair with no start to place on one axis - and the recordings were appended side by side instead.",
+            description="The dives merged away, in the order they were absorbed. Each is soft-deleted and **not "
+            "recoverable through the API**: its recordings, files, cylinders, sites, gear, species, people, tags "
+            "and notes are now the surviving dive's."
         ),
     ]
 
 
 class DiveNeighbor(PublicUUIDSchema):
-    """An adjacent dive: its uuid, enough to label a link to it, and the depth and time a
-    merge dialog offering both neighbours shows to tell them apart. Not a `DiveRead` - the
-    caller renders a prev/next control or a choice between two dives, not a dive, and the
-    full shape would cost the enrichment queries `_cached_read_dives` does per dive.
+    """An adjacent dive: its uuid, enough to label a link to it, and its depth and time in the
+    water to tell it apart from another. Not a `DiveRead` - the caller renders a prev/next control
+    or a row of a list, not a dive, and the full shape would cost the enrichment queries
+    `_cached_read_dives` does per dive.
     """
 
     dive_number: Annotated[int, Field(examples=[5])]
@@ -1242,6 +1237,77 @@ class DiveNeighbor(PublicUUIDSchema):
     submerged_time: Annotated[
         PostgresInteger,
         Field(examples=[2048], description="The dive computer's time in the water, in seconds, surface time excluded"),
+    ]
+
+
+class DiveMergeCandidate(DiveNeighbor):
+    """One dive of the run a merge is offered over: what a neighbour carries, where the dive lies
+    in time, and whether it is likely the same dive as the one asked about."""
+
+    likely_same_dive: Annotated[
+        bool,
+        Field(
+            description="Whether this dive is likely the same dive as the one asked about, that dive's own row "
+            "included: no more than 20 minutes at the surface between each dive of the group and the one before "
+            "it, and none of them a freedive"
+        ),
+    ]
+    surface_time_before: Annotated[
+        int | None,
+        Field(
+            ge=0,
+            examples=[240],
+            description="Seconds at the surface between the end of the dives listed above this one and this "
+            "dive's start, 0 where they overlap; null on the first row",
+        ),
+    ]
+    start_on_axis: Annotated[
+        int,
+        Field(
+            ge=0,
+            examples=[0],
+            description="Where this dive's recordings start on one time axis the rows share, in milliseconds "
+            "from the earliest start among the rows",
+        ),
+    ]
+    end_on_axis: Annotated[
+        int,
+        Field(
+            ge=0,
+            examples=[360000],
+            description="Where this dive's recordings end on the same axis, in milliseconds",
+        ),
+    ]
+    device: Annotated[
+        RecordingDevice | None,
+        Field(
+            description="The device of the recording `depth_outline` is drawn from, or of the primary recording "
+            "where none has a profile; null where its files named none"
+        ),
+    ]
+    depth_outline: Annotated[
+        DepthOutline | None,
+        Field(description="The depth curve a `GET /dives` row draws for this dive; null when there is none to draw"),
+    ]
+
+
+class DiveMergeCandidates(BaseModel):
+    """The dives a merge of one dive is offered over, and whether the app suggests it."""
+
+    dives: Annotated[
+        list[DiveMergeCandidate],
+        Field(
+            description="The run of dives holding this one, earliest first and this dive's own row among them: "
+            "every dive with less than an hour at the surface between it and the one before. Empty where this "
+            f"dive has no dive-computer recording. At most {MERGE_MAX_DIVES}, the nearest this dive"
+        ),
+    ]
+    merge_suggested: Annotated[
+        bool,
+        Field(
+            description="Whether the app suggests merging this dive with the others likely the same dive: true "
+            "where at least two rows are, until the diver keeps them separate"
+        ),
     ]
 
 
