@@ -41,6 +41,7 @@ from tests.test_dive_merge_rows import (
     _merge,
     _recordings,
     _samples,
+    _session,
     _two_halves,
 )
 from tests.test_logbook_import_batch import _codes, _count, _delete, _dive_ids, _import
@@ -396,3 +397,47 @@ class TestTheListAndTheImportAgree:
             [row] = (await _import(async_db, diver, [("listed.divejson", _logbook(dive))])).dives
             assert (row.outcome, row.uuid) == (ImportDiveOutcome.UNCHANGED, first.uuid)
         assert await _dive_ids(async_db, diver) == [first.id]
+
+
+class TestASessionMergedInOneRequest:
+    """Six records of one computer, merged at once: to an import, every one of them is the
+    merged dive."""
+
+    @pytest.mark.asyncio
+    async def test_its_uuids_and_its_files_add_no_dive(
+        self, volume: Any, merging: None, async_db: AsyncSession, db: Session
+    ) -> None:
+        diver = create_user(db)
+        pieces = await _session(async_db, db, diver)
+        dives = [dive for dive, _ in pieces]
+        await _merge(async_db, diver, *dives)
+        survivor = dives[0]
+        files = await _files_of(async_db, diver)
+
+        by_uuid = await _import(
+            async_db,
+            diver,
+            [
+                (
+                    "logbook.divejson",
+                    _logbook(*({"uuid": str(dive.uuid), "started_at": dive.start_time.isoformat()} for dive in dives)),
+                )
+            ],
+        )
+        by_files = await _import(
+            async_db, diver, [(f"piece-{index}.json", content) for index, (_, content) in enumerate(pieces)]
+        )
+        the_fourth = await _import(async_db, diver, [("piece-3.json", pieces[3][1])])
+
+        known = await known_dives(
+            async_db,
+            user_id=diver.id,
+            serial=SERIAL,
+            dives=[ListedDive(uuid=uuid_pkg.uuid4(), started_at=dive.start_time) for dive in dives],
+        )
+
+        for report in (by_uuid, by_files, the_fourth):
+            assert {(row.outcome, row.uuid) for row in report.dives} == {(ImportDiveOutcome.UNCHANGED, survivor.uuid)}
+        assert [row.dive_uuid for row in known] == [survivor.uuid] * len(dives)
+        assert await _dive_ids(async_db, diver) == [survivor.id]
+        assert await _files_of(async_db, diver) == files

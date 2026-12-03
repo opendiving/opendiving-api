@@ -43,8 +43,9 @@ from src.app.models.user import User
 from src.app.schemas.dive import DiveMergeRequest
 from src.app.services import blob_store
 from src.app.services.dive_files import store_recording_file
-from src.app.services.dive_profiles import MERGE_PARSER_KEY
+from src.app.services.dive_profiles import MERGE_PARSER_KEY, load_stored_profile
 from src.app.services.fold_backfill import backfill_folds
+from src.app.services.recording_shape import in_water_of
 from tests.conftest import db_available
 from tests.helpers.dive_files import suunto_json
 from tests.helpers.generators import (
@@ -1594,3 +1595,291 @@ class TestTheTimeSpanWhenTheGapIsLonger:
         times = (await _profile(async_db, recording.id)).data["depth"]["t"]
         assert times[3] == 30 * 60 * 1000
         assert (await _row(async_db, first)).submerged_time == 30 * 60 + 20
+
+
+# ---------------------------------------------------------------- any number of dives
+
+# A training dive one computer cut into six by surfacing: minutes after the first start, and
+# minutes long. Samples every 30 seconds, few enough that no record and no fold reaches the cap.
+SESSION_START = datetime.fromisoformat("2026-09-08T10:41:00.000+03:00")
+SESSION = ((0, 6), (8, 4), (13, 9), (25, 3), (32, 11), (45, 5))
+SAMPLE_STEP = 30
+P_SERIAL = "253810000400"
+O_SERIAL = "D9772626"
+
+
+def _piece(after: int, length: int, *, serial: str = P_SERIAL, depth_cm: int = 500) -> tuple[datetime, bytes]:
+    start = SESSION_START + timedelta(minutes=after)
+    content = _export(
+        start=start.isoformat(timespec="milliseconds"),
+        serial=serial,
+        duration=length * 60,
+        max_depth=str(depth_cm / 100),
+        samples=_samples(length * 60 // SAMPLE_STEP, step=SAMPLE_STEP, depth_cm=depth_cm),
+    )
+    return start, content
+
+
+async def _session(
+    async_db: AsyncSession,
+    db: Session,
+    diver: User,
+    pieces: tuple[tuple[int, int], ...] = SESSION,
+    *,
+    serial: str = P_SERIAL,
+    number: int = 210,
+    depth_cm: int = 500,
+) -> list[tuple[Dive, bytes]]:
+    """One dive per piece, each with its record attached, as an import of the computer leaves them."""
+    dives: list[tuple[Dive, bytes]] = []
+    for index, (after, length) in enumerate(pieces):
+        start, content = _piece(after, length, serial=serial, depth_cm=depth_cm + 100 * index)
+        dive = _dive_at(db, diver, start.astimezone(UTC), number=number + index)
+        await _attach(async_db, diver, dive, content, filename=f"{serial}-{index}.json")
+        dives.append((dive, content))
+    return dives
+
+
+def _times(pieces: tuple[tuple[int, int], ...], *, origin: int = 0) -> list[int]:
+    """Each piece's sample times on the axis of the piece starting `origin` minutes in."""
+    return [
+        (after - origin) * 60_000 + step * SAMPLE_STEP * 1000
+        for after, length in pieces
+        for step in range(length * 60 // SAMPLE_STEP)
+    ]
+
+
+class TestManyRecordsOfOneComputer:
+    @pytest.mark.parametrize("count", [3, 6])
+    @pytest.mark.asyncio
+    async def test_they_fold_into_one_recording_each_record_at_its_own_offset(
+        self, volume: Any, merging: None, async_db: AsyncSession, db: Session, diver: User, count: int
+    ) -> None:
+        pieces = SESSION[:count]
+        dives = [dive for dive, _ in await _session(async_db, db, diver, pieces)]
+
+        result = await _merge(async_db, diver, *reversed(dives))
+
+        first = dives[0]
+        assert result.dive.uuid == first.uuid
+        assert result.removed_dive_uuids == [dive.uuid for dive in dives[1:]]
+        [recording] = await _recordings(async_db, first)
+        profile = await _profile(async_db, recording.id)
+        # Every record's samples where the computer took them, and nothing in the gaps between.
+        assert profile.data["depth"]["t"] == _times(pieces)
+        assert profile.data["depth"]["v"] == [
+            500 + 100 * index for index, (_, length) in enumerate(pieces) for _ in range(length * 60 // SAMPLE_STEP)
+        ]
+        assert profile.parser_key == MERGE_PARSER_KEY
+        files = (await async_db.execute(select(DiveFile).where(DiveFile.recording_id == recording.id))).scalars().all()
+        assert sorted(row.original_filename for row in files) == [f"{P_SERIAL}-{index}.json" for index in range(count)]
+        assert all(row.dive_id == first.id and (volume / row.storage_key).exists() for row in files)
+        for dive in dives[1:]:
+            assert (await _row(async_db, dive)).is_deleted is True
+
+    @pytest.mark.asyncio
+    async def test_one_request_and_a_pair_at_a_time_hold_the_same_samples(
+        self, volume: Any, merging: None, async_db: AsyncSession, db: Session
+    ) -> None:
+        """With every record under the cap, folding pair by pair and folding the request at once
+        put the same depths at the same times; what the request saves is the re-cap at every
+        step, which only a record over the cap can show."""
+        at_once, pair_by_pair = create_user(db), create_user(db)
+        together = [dive for dive, _ in await _session(async_db, db, at_once)]
+        apart = [dive for dive, _ in await _session(async_db, db, pair_by_pair)]
+
+        await _merge(async_db, at_once, *together)
+        for dive in apart[1:]:
+            await _merge(async_db, pair_by_pair, apart[0], dive)
+
+        [one] = await _recordings(async_db, together[0])
+        [other] = await _recordings(async_db, apart[0])
+        merged, chained = await _profile(async_db, one.id), await _profile(async_db, other.id)
+        assert merged.data["depth"] == chained.data["depth"]
+        assert merged.depth_sample_count == len(_times(SESSION))
+
+    @pytest.mark.asyncio
+    async def test_each_absorbed_dives_notes_sit_under_a_heading_of_their_own_in_order(
+        self, volume: Any, merging: None, async_db: AsyncSession, db: Session, diver: User
+    ) -> None:
+        dives = [dive for dive, _ in await _session(async_db, db, diver, SESSION[:4])]
+        for dive, notes in zip(dives, ("Skills at 5 m.", "Mask clear.", "", "Ascent."), strict=True):
+            dive.notes = notes
+        db.commit()
+
+        await _merge(async_db, diver, *dives)
+
+        assert (await _row(async_db, dives[0])).notes == (
+            "Skills at 5 m.\n\n"
+            "Notes from dive 211, merged into this one:\nMask clear.\n\n"
+            "Notes from dive 213, merged into this one:\nAscent."
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_tank_starts_on_the_first_records_pressure_and_ends_on_the_last(
+        self, volume: Any, merging: None, async_db: AsyncSession, db: Session, diver: User
+    ) -> None:
+        dives = [dive for dive, _ in await _session(async_db, db, diver, SESSION[:3])]
+        db.add_all(
+            [
+                DiveMixture(
+                    dive_id=dive.id, gas_number=0, oxygen=21.0, helium=0.0, start_pressure=start, end_pressure=end
+                )
+                for dive, (start, end) in zip(dives, ((200.0, 150.0), (150.0, 100.0), (100.0, 60.0)), strict=True)
+            ]
+        )
+        db.commit()
+
+        await _merge(async_db, diver, *dives)
+
+        rows = (
+            await async_db.execute(
+                select(DiveMixture.start_pressure, DiveMixture.end_pressure).where(DiveMixture.dive_id == dives[0].id)
+            )
+        ).all()
+        assert [tuple(row) for row in rows] == [(200.0, 60.0)]
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_on_the_last_dive_leaves_the_first_ones_as_they_were(
+        self, volume: Any, merging: None, async_db: AsyncSession, db: Session, diver: User
+    ) -> None:
+        dives = [dive for dive, _ in await _session(async_db, db, diver, SESSION[:2])]
+        by_hand = _dive_at(db, diver, (SESSION_START + timedelta(minutes=30)).astimezone(UTC), number=230)
+
+        with pytest.raises(UnprocessableEntityException, match="Dive 230"):
+            await _merge(async_db, diver, *dives, by_hand)
+
+        for dive in (*dives, by_hand):
+            assert (await _row(async_db, dive)).is_deleted is False
+        for dive in dives:
+            [recording] = await _recordings(async_db, dive)
+            assert (await _profile(async_db, recording.id)).parser_key != MERGE_PARSER_KEY
+
+
+class TestTwoComputersCutApart:
+    # The second computer cut the same session at other places, and started half a minute late.
+    O_PIECES = ((0, 10), (11, 11))
+
+    async def _both(self, async_db: AsyncSession, db: Session, diver: User) -> tuple[list[Dive], list[Dive]]:
+        primary = [dive for dive, _ in await _session(async_db, db, diver, SESSION[:3])]
+        second = [
+            dive
+            for dive, _ in await _session(
+                async_db,
+                db,
+                diver,
+                tuple((after, length) for after, length in self.O_PIECES),
+                serial=O_SERIAL,
+                number=310,
+                depth_cm=1500,
+            )
+        ]
+        return primary, second
+
+    @pytest.mark.asyncio
+    async def test_each_computer_ends_as_one_recording_the_primary_first(
+        self, volume: Any, merging: None, async_db: AsyncSession, db: Session, diver: User
+    ) -> None:
+        primary, second = await self._both(async_db, db, diver)
+
+        result = await _merge(async_db, diver, *second, *primary)
+
+        survivor = primary[0]
+        assert result.dive.uuid == survivor.uuid
+        recordings = await _recordings(async_db, survivor)
+        assert [(row.ordinal, row.device_serial) for row in recordings] == [(0, P_SERIAL), (1, O_SERIAL)]
+        p_profile = await _profile(async_db, recordings[0].id)
+        o_profile = await _profile(async_db, recordings[1].id)
+        assert p_profile.data["depth"]["t"] == _times(SESSION[:3])
+        assert o_profile.data["depth"]["t"] == _times(self.O_PIECES)
+
+    @pytest.mark.asyncio
+    async def test_the_dives_figures_are_the_primarys(
+        self, volume: Any, merging: None, async_db: AsyncSession, db: Session, diver: User
+    ) -> None:
+        primary, second = await self._both(async_db, db, diver)
+
+        await _merge(async_db, diver, *primary, *second)
+
+        survivor = primary[0]
+        [p_recording, _] = await _recordings(async_db, survivor)
+        stored = await load_stored_profile(async_db, recording_id=p_recording.id)
+        assert stored is not None
+        in_water = in_water_of(stored.profile)
+        assert in_water is not None
+        row = await _row(async_db, survivor)
+        assert row.submerged_time == in_water.submerged_time
+        assert row.avg_depth == float(in_water.avg_depth)
+        # The deepest reading of either computer, which is the second's.
+        assert row.max_depth == 16.0
+
+    @pytest.mark.asyncio
+    async def test_a_tank_both_computers_fold_keeps_the_primary_folds_pressures(
+        self, volume: Any, merging: None, async_db: AsyncSession, db: Session, diver: User
+    ) -> None:
+        primary, second = await self._both(async_db, db, diver)
+        readings = {
+            primary[0].id: (200.0, 170.0),
+            primary[1].id: (170.0, 150.0),
+            primary[2].id: (150.0, 120.0),
+            second[0].id: (210.0, 160.0),
+            second[1].id: (160.0, 130.0),
+        }
+        db.add_all(
+            [
+                DiveMixture(
+                    dive_id=dive_id, gas_number=0, oxygen=21.0, helium=0.0, start_pressure=start, end_pressure=end
+                )
+                for dive_id, (start, end) in readings.items()
+            ]
+        )
+        db.commit()
+
+        await _merge(async_db, diver, *second, *primary)
+
+        rows = (
+            await async_db.execute(
+                select(DiveMixture.start_pressure, DiveMixture.end_pressure).where(DiveMixture.dive_id == primary[0].id)
+            )
+        ).all()
+        assert [tuple(row) for row in rows] == [(200.0, 120.0)]
+
+
+class TestWhatIsAppended:
+    @pytest.mark.asyncio
+    async def test_a_record_with_no_start_and_a_device_nothing_matches_sit_beside_the_others(
+        self, volume: Any, merging: None, async_db: AsyncSession, db: Session, diver: User
+    ) -> None:
+        first, unplaced = [dive for dive, _ in await _session(async_db, db, diver, SESSION[:2])]
+        [(other, _)] = await _session(async_db, db, diver, ((20, 5),), serial=O_SERIAL, number=310)
+        [recording] = await _recordings(async_db, unplaced)
+        await async_db.execute(
+            update(DiveRecording)
+            .where(DiveRecording.id == recording.id)
+            .values(start_time=None, utc_offset_minutes=None)
+        )
+        await async_db.commit()
+
+        await _merge(async_db, diver, first, unplaced, other)
+
+        recordings = await _recordings(async_db, first)
+        assert [(row.ordinal, row.device_serial, row.start_time is None) for row in recordings] == [
+            (0, P_SERIAL, False),
+            (1, P_SERIAL, True),
+            (2, O_SERIAL, False),
+        ]
+        assert (await _profile(async_db, recordings[0].id)).parser_key != MERGE_PARSER_KEY
+
+
+class TestTheRequestsBounds:
+    def test_a_uuid_twice_among_several_is_refused(self) -> None:
+        one, other = uuid_pkg.uuid4(), uuid_pkg.uuid4()
+
+        with pytest.raises(ValueError, match="cannot be merged with itself"):
+            DiveMergeRequest(dive_uuids=[one, other, one])
+
+    def test_a_hundred_dives_is_the_most(self) -> None:
+        DiveMergeRequest(dive_uuids=[uuid_pkg.uuid4() for _ in range(100)])
+
+        with pytest.raises(ValueError, match="at most 100"):
+            DiveMergeRequest(dive_uuids=[uuid_pkg.uuid4() for _ in range(101)])
