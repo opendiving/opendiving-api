@@ -7184,7 +7184,7 @@ merge - so a value the diver cleared survives a repeat, a deletion and a backfil
 position from a recording past the first is a guess, and fills only a row recording nothing it
 contradicts, or the last row meeting the last cylinder. Pressures fill as a pair. A recording past
 the first appends no cylinder carrying nothing. A fold's pressures are the exception: see *"Merging
-two dives keeps the gap and synthesises nothing"*.
+folds each computer's records and synthesises nothing"*.
 
 ## Map tiles are drawn once for the whole instance, and any signed-in account may read one
 
