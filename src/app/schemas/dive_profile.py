@@ -447,7 +447,7 @@ class RecordingProfileRead(DiveProfileRead):
         Field(
             description="Where these samples came from: `file` (read from this recording's stored files, and "
             "read from them again whenever this app's reader moves on), `divejson_import` (supplied by an "
-            "imported document) or `merge` (two recordings' samples folded onto one axis)."
+            "imported document) or `merge` (a dive computer's records folded onto one axis by a merge)."
         ),
     ]
     dive_end_time: Annotated[

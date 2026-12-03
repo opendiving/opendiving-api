@@ -720,12 +720,13 @@ async def _move_links(db: AsyncSession, *, from_dive_id: int, to_dive_id: int, d
 
 
 async def _fold_sightings(db: AsyncSession, *, from_dive_id: int, to_dive_id: int, dive_number: int) -> None:
-    """Complete each sighting both dives record from the other dive's, before it is left behind.
+    """Complete each sighting the surviving dive and an absorbed one both record from the
+    absorbed dive's, before it is left behind.
 
-    Two records of one dive counted the same animals, so the surviving dive's quantity stands
+    Records of one dive counted the same animals, so the surviving dive's quantity stands
     rather than the counts being summed - its count or its band, whichever it carries - and only a
-    sighting carrying neither takes the other's, as the absorbed recording's readouts fill the
-    surviving one's blanks. The other's note joins under its dive's number, as the dives' own
+    sighting carrying neither takes the absorbed one's, as an absorbed record's readouts fill the
+    surviving one's blanks. The absorbed one's note joins under its dive's number, as the dives' own
     notes do (`merged_notes`).
     """
     absorbed = aliased(DiveSpecies)

@@ -115,10 +115,10 @@ class DiveProfile(Base, PublicUUIDMixin, TimestampMixin):
     # **Which of three things this profile is**, which is more than "which format was read":
     # a format id one of this app's readers names means the samples were read from the
     # recording's files in order and can be read again; `divejson_import` means a document
-    # supplied them and no file here can re-yield them; `merge` means two recordings' samples
-    # were folded on one axis. The two sentinels are what both backfills refuse to overwrite,
+    # supplied them and no file here can re-yield them; `merge` means records' samples were
+    # folded on one axis. The two sentinels are what both backfills refuse to overwrite,
     # and the distinction is on the *profile* rather than on a file precisely because a merged
-    # recording may still hold the files either part had.
+    # recording may still hold the files each part had.
     parser_key: Mapped[str] = mapped_column(String(32))
     extractor_version: Mapped[int] = mapped_column(Integer)
 

@@ -45,9 +45,9 @@ class DiveRecording(Base, PublicUUIDMixin, TimestampMixin):
     work around.
 
     **One row deletion is deliberately elsewhere**, and it is the exception that says what
-    `delete_recording` is for: `services/dive_merge.py` folds two records of one dive into
-    one recording and deletes the absorbed row directly, having first moved its files onto
-    the survivor. `delete_recording` would read those files' storage keys and unlink the
+    `delete_recording` is for: `services/dive_merge.py` folds a computer's records of one dive
+    into one recording and deletes each absorbed row directly, having first moved its files
+    onto the survivor. `delete_recording` would read those files' storage keys and unlink the
     blobs after the commit, which is exactly wrong for bytes that just moved.
     """
 

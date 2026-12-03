@@ -1765,7 +1765,7 @@ async def read_dive_profile(
     `started_at`, which is why a recording carries a start of its own.
 
     `provenance` says where the samples came from - read off this recording's files,
-    supplied by an imported document, or folded from two recordings by a merge. The same
+    supplied by an imported document, or folded from a computer's records by a merge. The same
     value rides `recordings[].profile` on `GET /dive/{uuid}`, so a client that has the dive
     read already need not fetch the samples to ask.
 

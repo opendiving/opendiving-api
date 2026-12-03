@@ -366,9 +366,9 @@ def is_same_recording(incoming: RecordingFacts, stored: RecordingFacts) -> bool:
     writes the diver's `<divenumber>`, not the computer's `<internaldivenumber>`.
 
     **A shared serial yields to the span on a recording the merge action produced**
-    (`stored.merged`). It spans both halves of an interrupted dive under the first half's
-    start, so a file of the first half alone shares its serial and start and would fill it
-    from half a dive. Only the profile's parser key marks one here; a merged recording whose
+    (`stored.merged`). It spans every piece of a dive under the first piece's start, so a file
+    of the first piece alone shares its serial and start and would fill it from part of a
+    dive. Only the profile's parser key marks one here; a merged recording whose
     key a re-derivation replaced is recognised by its files' starts, which the database
     cannot answer and `dive_files.is_same_stored_recording` reads (`holds_another_start`).
 
@@ -427,7 +427,7 @@ def holds_another_start(stored: RecordingFacts, file_starts: Sequence[tuple[date
     """Whether a recording's kept files state a start beyond the gate's tolerance of its own.
 
     No recording this gate built can: it admits a file only within that tolerance of the
-    stored start. A merge's can, holding both halves' files under the first half's start -
+    stored start. A merge's can, holding every piece's files under the first piece's start -
     which is how one is recognised once a re-derivation has replaced its `merge` profile.
     """
     if stored.start_time is None:
@@ -443,11 +443,11 @@ def holds_listed_start(stored: RecordingFacts, start: datetime, offset: int | No
 
     Within the same-recording tolerance of the recording's own start, on the gates' clock;
     or, on a merge's recording, anywhere from its start through the end of its samples, which
-    is where the later record it absorbed began. The device is the caller's to have compared.
+    is where each later record it absorbed began. The device is the caller's to have compared.
 
     Asked by the dive-computer list and by logbook import alike (`dive_files.merge_holding`),
     so a record the list holds is one an import adds no dive for. No gate asks the span clause:
-    a file of a merged span's later half would fill the merge from half a dive, and a record
+    a file of a merged span's later piece would fill the merge from part of a dive, and a record
     the merge holds belongs to it instead.
     """
     if stored.start_time is None:

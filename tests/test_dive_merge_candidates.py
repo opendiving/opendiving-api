@@ -5,7 +5,7 @@ reading them back as rows, and the column the write keeps, run against Postgres 
 one; the routes' order of ownership and cache needs neither.
 """
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from fnmatch import fnmatch
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -273,7 +273,7 @@ class TestFindMergeCandidates:
         assert [row.dive_number for row in answer.dives] == list(range(200, 207))
         assert answer.dives[0].max_depth == 205.0
         assert answer.dives[2].submerged_time == 9 * 60
-        assert answer.dives[0].start_time.utcoffset() == timedelta(hours=3)
+        assert answer.dives[0].start_time == datetime(2026, 9, 8, 10, 41, tzinfo=timezone(timedelta(hours=3)))
         assert answer.dives[0].device is not None and answer.dives[0].device.serial == "253810000400"
         assert answer.dives[0].depth_outline is None
         assert answer.merge_suggested is True

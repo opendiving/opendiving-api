@@ -343,7 +343,7 @@ def _holding(
 def _keeps_original(one: _Stored, start: datetime, offset: int | None) -> bool:
     """Whether this recording keeps the computer's original of the dive listed at this start.
 
-    A recording that is one record holds only that record's original. A merge's holds two
+    A recording that is one record holds only that record's original. A merge's holds several
     records' files, and only an original's fallback start says which record it is: it must
     lie within the same-recording tolerance of the listed start, compared as instants, so a
     listed wall clock, which no instant can be put beside without inventing an offset, and a

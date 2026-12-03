@@ -49,10 +49,12 @@ else; what is here is the source, and the notes for working on it.
   samples, along with **the mode, salinity and decompression model that computer ran with, and its
   CNS, OTU and surface-pressure readouts**, all of which two computers on one dive legitimately
   disagree about. The account keeps its dive computers in an order, and where a second computer's
-  recording joins a dive, the one higher in it is shown by default. A computer that shut down
-  mid-water logs the dive twice, so two dives can be **merged** into one: the two records land on a
-  single axis with the stretch the computer was off left empty, and nothing is invented to bridge
-  it.
+  recording joins a dive, the one higher in it is shown by default. A computer ends a dive once its
+  diver has been at the surface for a while, so a dive with time at the surface is logged in pieces,
+  and any number of them can be **merged** into one in a single step: each computer's records land
+  on a single axis with every stretch it was off left empty, and nothing is invented to bridge it.
+  The dives around one that are likely the same dive are listed too, so the app can suggest the
+  merge.
 - **Air consumption** — SAC and RMV derived automatically, per tank on multi-tank dives, plus a
   gas-use history endpoint powering the dashboard trend chart.
 - **Species log** — record what you saw on a dive, and for each species how many you counted or a
@@ -243,16 +245,16 @@ restore) and **user** (profile, avatar, check-in portrait, the check-in details,
 email change, dive statistics, gas-use history, the species life list, species suggestions for the
 dive form, account deletion); **API keys**, which a diver creates, lists and revokes for tools of
 their own; **dives**, the bulk of it, with their **recordings** — attach an export, read one
-recording's per-sample profile back, fold two dives into one — alongside **trips**, **dive sites**
-with the public **Commons** export where this instance is its primary and each record's **history**
-of accepted changes, the shared **species** catalog a dive can reference with the **photo
-proposals** any account may send for it, a **geocoding** helper for naming a site pinned on a map,
-and the **map tiles** every card and page head is composed from, drawn once for the whole instance,
-with the **map style** they are drawn on; **gear** as items, sets, service schedules and service
-records; **certifications** with their card images and the **courses** that issued them; **export**
-in DiveJSON, UDDF, CSV or full-archive form and **import** back from either of the first and the
-last, or from any format the converter reads; **invitations**, which exist only where the operator
-has closed registration (`REGISTRATION_MODE`, documented with the rest of the settings in
+recording's per-sample profile back, fold any number of dives into one — alongside **trips**, **dive
+sites** with the public **Commons** export where this instance is its primary and each record's
+**history** of accepted changes, the shared **species** catalog a dive can reference with the
+**photo proposals** any account may send for it, a **geocoding** helper for naming a site pinned on
+a map, and the **map tiles** every card and page head is composed from, drawn once for the whole
+instance, with the **map style** they are drawn on; **gear** as items, sets, service schedules and
+service records; **certifications** with their card images and the **courses** that issued them;
+**export** in DiveJSON, UDDF, CSV or full-archive form and **import** back from either of the first
+and the last, or from any format the converter reads; **invitations**, which exist only where the
+operator has closed registration (`REGISTRATION_MODE`, documented with the rest of the settings in
 `src/.env.example`) — somebody with no account asks for one, and the route answers 404 on an open
 instance; the **connect link** a member makes, resets and removes, in every mode; and **admin**, the
 operator's own — the queue of people who have asked to be let in, inviting or removing them in a

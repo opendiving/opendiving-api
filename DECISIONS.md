@@ -6353,12 +6353,12 @@ same-recording then strict, never loose.
 Two exports of one dive can trim it differently: a Perdix logs on at the surface, so its own log
 runs to 4 010 s where Shearwater Cloud's UDDF stops at 3 730 s. Where both carry a serial and the
 serials match, with starts within 2 s, `is_same_recording` waives the span clause. Not on a
-recording `POST /dives/merge` produced: it spans both halves of an interrupted dive under the first
-half's start, and a file of that half alone would fill it. A merge is known by its `merge` profile
-or, where a re-derivation replaced that, by a kept file starting outside the tolerance
-(`holds_another_start`), the files being read only for a pair resting on the serial. Neither half
-then matches; an import places such a record on the merge before either gate is asked (*A merge is
-not a deletion*).
+recording `POST /dives/merge` produced: it spans every piece of a dive under the first piece's
+start, and a file of that piece alone would fill it. A merge is known by its `merge` profile or,
+where a re-derivation replaced that, by a kept file starting outside the tolerance
+(`holds_another_start`), the files being read only for a pair resting on the serial. No piece then
+matches; an import places such a record on the merge before either gate is asked (*A merge is not a
+deletion*).
 
 ## Of two profiles of one recording, the richer is kept
 
@@ -6415,32 +6415,23 @@ row outlives its format. The prose that spells the set out — `README.md`,
 `api/v1/logbook_import.py`, `schemas/logbook_import.py` — cannot be derived, so the test's message
 names those files.
 
-## Merging two dives keeps the gap and synthesises nothing
+## Merging folds each computer's records and synthesises nothing
 
-`POST /dives/merge` folds two of one diver's dives: a computer restarting mid-water logs two records
-the strict gate refuses to fold unasked. Hand-entered dives get a 422 naming which lacks a
-recording.
+`POST /dives/merge` folds 2 to 100 of one diver's dives in one transaction: a computer ends a dive
+after a surface delay or a restart, and the strict gate never folds one computer's records unasked.
+A hand-entered dive is a 422 naming it; a refused request writes nothing.
 
-The earlier dive survives by `starts_before` (`delta_seconds`' rule, `services/dive_recordings.py`),
-`_orders_first` breaking ties by id; the loser is soft-deleted. Same-device records fold into one
-recording; different devices or a NULL start append. The offset is the recordings' delta, never the
-dives'. The gap stays empty: `join_profiles` is not `fill_channels`; pressure joins by `gas_number`;
-markers all stay. Provenance is `merge`, so `should_extract` never re-extracts and a later attach or
-file deletion leaves the profile and gate figures alone (`_keeps_stored_profile`); files stay. A
-fold's `submerged_time` and `avg_depth` are its time in the water; side by side they stand;
-`max_depth` is the deepest reading; `None` means leave alone; `start_time` stays; the absorbed
-record's device, settings and surface pressure fill the survivor's blanks; its CNS, OTU and paired
-tank pressures go by side (`_write_fold`); the fixes are derived from the merged files in attach
-order without clearing (`derive_dive_fixes`), not by side - one rule is what a client can predict,
-and a record cut off underwater has no surfacing fix, so the later half's file normally gives the
-exit. Where the first half's file carries one and was uploaded first, the fold exits at the restart.
-Rejected: fill-only, which ends the dive at the restart and halves its SAC; the cost: a value the
-diver typed on the surviving dive's other side is replaced. An `avg_depth` failing
-`ck_dive_avg_depth_within_max` is a 422, not a write. `relabel_gas_numbers` precedes the join,
-keeping `usage` and filling the survivor's blank cylinder members from the absorbed rows it pairs,
-as an arrival does, an empty absorbed row not appended; moved profiles use
-`replace_profile_samples`, never `store_profile`. Join rows re-point, collisions stay, notes append
-within `NOTES_MAX_LENGTH`. `rederive_recording` and `delete_recording` are not reused.
+The earliest dive survives by `merge_order`, on one clock for every dive (`seconds_on_one_clock`),
+ties by id; the rest are absorbed in that order and soft-deleted. Each arriving recording folds into
+the survivor's first same-device recording with a start, else it is appended, so two computers end
+as two recordings. A fold offsets each record by its start less the earliest's, joins in start order
+(`join_profiles`, gaps left empty) and caps once. Rejected: chained pair merges, re-capping at every
+step and committing half a session where a later step refuses. Provenance is `merge`; files stay.
+`submerged_time` and `avg_depth` are the primary fold's time in the water, else they stand. Blanks
+fill in arrival order; CNS, OTU and tank pressures go by side, the primary fold's winning a shared
+tank. Rejected: fill-only, which ends the dive at the first restart and halves its SAC. Fixes come
+from the merged files in attach order (`derive_dive_fixes`), not by side: one rule a client can
+predict.
 
 ## A merge is not a deletion
 
@@ -6478,7 +6469,7 @@ break; the overload stays in storage as the re-extractable flag. `ProfileEventTy
 take the same shape. Rejected: raw `parser_key` (`files[].parser_key` already names the format) and
 a boolean `reproducible`, collapsing the two cases.
 
-`FILE` is not "has files": a merged recording keeps both halves' files, samples still `merge`.
+`FILE` is not "has files": a merged recording keeps every piece's files, samples still `merge`.
 
 `DiveProfileInfo` gains the member; `DiveProfileRead` cannot, being `ExportRecording.profile` — the
 DiveJSON `profile` object, `additionalProperties: false`. `GET /dive/{uuid}/recording/{rid}/profile`

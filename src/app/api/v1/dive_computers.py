@@ -80,8 +80,8 @@ async def read_dive_computer_known_dives(
     is a dive of the caller's that is not deleted, or one merged into such a dive, which then
     holds it; or when a dive of the caller's that is not deleted has a recording that names the
     serial, compared trimmed and case-folded, and that recording either started within two
-    seconds of the listed start, or is one computer's two records of a dive merged into one
-    and the listed start falls from its start through the end of its samples. Two starts are
+    seconds of the listed start, or is one computer's records of a dive merged into one and
+    the listed start falls from its start through the end of its samples. Two starts are
     compared as instants where both carry a UTC offset, and as wall clocks where either does
     not. Nothing else holds a dive: not the same start under another serial, a recording that
     names no serial or no start, a deleted dive, or another account's. A dive the answer holds
@@ -91,7 +91,7 @@ async def read_dive_computer_known_dives(
     `has_original` is true when the recording that holds the listed dive - or, for a dive held
     by its uuid, one of the holding dive's recordings that name the serial - keeps a
     dive-computer original download, as the iOS app uploads it: on a recording of one record,
-    any such file; on one computer's two records merged into one, a file whose own start lies
+    any such file; on one computer's records merged into one, a file whose own start lies
     within two seconds of the listed start, compared as instants, so a listed start without a
     UTC offset or a file that records no start of its own answers false. An export under its
     own format, a file on another recording or another dive, and a file uploaded without the

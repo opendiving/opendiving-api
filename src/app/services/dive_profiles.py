@@ -170,9 +170,9 @@ def current_reader_versions() -> frozenset[str]:
 # re-yield them.
 #
 # `divejson_import` is a profile a document supplied - see *"Importing a logbook is the one
-# client-supplied profile"* in `DECISIONS.md`. `merge` is two recordings' samples folded
-# onto one axis. The distinction lives on the *profile* rather than on a file precisely
-# because a merged recording may still hold the files either part had, so asking a file
+# client-supplied profile"* in `DECISIONS.md`. `merge` is records' samples folded onto one
+# axis. The distinction lives on the *profile* rather than on a file precisely because a
+# merged recording may still hold the files each part had, so asking a file
 # would say "re-extractable" about samples no file contains.
 IMPORT_PARSER_KEY = "divejson_import"
 MERGE_PARSER_KEY = "merge"
@@ -463,7 +463,7 @@ class StoredProfile:
 
     `LoadedProfile` above is the serialization shape - the raw payload, for the two callers
     that hand it straight to a client. This is the reasoning shape, for the caller that has
-    to fold two of them together, and it carries the provenance columns because rewriting
+    to fold several of them together, and it carries the provenance columns because rewriting
     the row means putting them back unchanged.
     """
 
@@ -969,9 +969,9 @@ def profile_from_data(data: Mapping[str, Any]) -> NormalizedProfile:
     """The stored JSONB payload back as a `NormalizedProfile`, the inverse of `to_data`.
 
     The one way anything reads samples that are already stored rather than extracting them
-    from bytes, and it exists for the merge: folding two records of one dive onto one axis
-    means reading back what each of them stored, because one of the two halves may have no
-    file behind it at all.
+    from bytes, and it exists for the merge: folding a computer's records of one dive onto one
+    axis means reading back what each of them stored, because a piece may have no file behind
+    it at all.
 
     **`gas_attribution` comes back empty, always**, and that is the same rule `fill_channels`
     follows: it is derived from the events and the depth channel together, so a value carried
@@ -1012,7 +1012,7 @@ def shift_profile(profile: NormalizedProfile, milliseconds: int) -> NormalizedPr
 
     What puts a record onto another start's clock: its `times` are elapsed from the start it
     was read against, so re-expressing them from another start is an addition and nothing
-    else. A merge moves the later of two records of one dive onto the earlier's axis; the
+    else. A merge moves each record of one dive onto the earliest record's axis; the
     attach path moves each file of a recording onto the recording's stored start, and there
     the offset may be negative. No sample is invented or resampled - the gap between two
     records stays a gap, which is what DiveJSON §5.4 requires.
@@ -1150,7 +1150,7 @@ def profile_payload_digest(profile: NormalizedProfile) -> str:
     """A provenance digest for a profile that no file on this instance produced.
 
     Hashes the stored payload itself, which is the only thing there is to hash: a document
-    supplied these samples, or a merge folded them out of two records. It can never equal a
+    supplied these samples, or a merge folded them out of several records. It can never equal a
     `dive_file.sha256` - the digest is over the payload, not over any bytes a file holds - so
     it cannot accidentally satisfy `should_extract`, which refuses an unreproducible
     provenance outright in any case.
@@ -1312,7 +1312,7 @@ async def load_stored_profile(db: AsyncSession, *, recording_id: int) -> StoredP
 
     `load_profile` hands back the raw payload for the two callers that serialize it - the
     read route and the UDDF writer - and this is for the one that has to *reason* about the
-    samples: `services/dive_merge.py`, folding two records of one dive onto one axis. Going
+    samples: `services/dive_merge.py`, folding a computer's records of one dive onto one axis. Going
     through here rather than through `load_profile(...).data` keeps the merge off the stored
     encoding, which outside this module only the UDDF writer reads.
 

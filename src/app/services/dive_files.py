@@ -696,10 +696,11 @@ def fold_tank_pressures(
     absorbed: Sequence[DiveMixtureRead], survivor: Sequence[DiveMixtureRead], *, survivor_first: bool
 ) -> dict[int, dict[str, float | None]]:
     """A folded tank's start pressure from the earlier record and its end from the later, by
-    the surviving row's id.
+    the surviving row's id, for a fold of two records.
 
-    `POST /dives/merge`'s rule where one computer's two records fold into one, and only there:
-    the records run one after the other, so the earlier one's end is the tank at the restart,
+    `POST /dives/merge`'s by-side rule where one computer's records fold into one, as
+    `fold_backfill` repairs a two-record fold made before the rule existed: the records run
+    one after the other, so the earlier one's end is the tank at the restart,
     not at the surface. A pair `pair_may_fill` would refuse is two tanks, and stays as the
     fill leaves it; so does a tank either record has no start for, the pressures filling as a
     pair. The later record's end falls back to the earlier's where it has none.
@@ -1565,7 +1566,7 @@ async def rederive_recording(
 def _keeps_stored_profile(existing: ExistingProfileRow | None, extraction: RecordingExtraction) -> bool:
     """Whether a re-derivation must leave the recording's stored profile as it is.
 
-    **A merge's, always.** Its samples join two records, and its files are the halves: what
+    **A merge's, always.** Its samples join several records, and its files are the pieces: what
     they yield after a deletion, or beside a header-only file, is part of what it describes.
     **A document's, when it is richer than what the files yield.** A file joining a file-less
     imported recording is a whole second reading of it (`is_same_recording`), and its samples
