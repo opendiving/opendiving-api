@@ -164,9 +164,9 @@ class TestUnitsPreference:
         )
 
         assert values.unit_preferences.model_dump() == dict.fromkeys(UNIT_FAMILIES, "metric")
-        assert values.model_dump()["units"] == "metric"
+        assert "units" not in values.model_dump()
 
-    def test_a_family_the_stored_record_lacks_reads_as_metric_and_units_follows_depth(self):
+    def test_a_family_the_stored_record_lacks_reads_as_metric(self):
         values = UserRead.model_validate(
             {
                 "uuid": uuid7(),
@@ -177,15 +177,12 @@ class TestUnitsPreference:
             }
         )
 
-        assert values.model_dump(include={"units", "unit_preferences"}) == {
-            "units": "imperial",
-            "unit_preferences": {
-                "depth": "imperial",
-                "pressure": "fathoms",
-                "volume": "metric",
-                "weight": "metric",
-                "temperature": "metric",
-            },
+        assert values.unit_preferences.model_dump() == {
+            "depth": "imperial",
+            "pressure": "fathoms",
+            "volume": "metric",
+            "weight": "metric",
+            "temperature": "metric",
         }
 
     @pytest.mark.parametrize(
@@ -195,10 +192,9 @@ class TestUnitsPreference:
         with pytest.raises(ValidationError):
             UserUpdate.model_validate({"unit_preferences": value})
 
-    @pytest.mark.parametrize("value", [None, "cubits"])
-    def test_an_invalid_units_is_rejected(self, value):
+    def test_the_account_has_no_units_preset_to_send(self):
         with pytest.raises(ValidationError) as exc_info:
-            UserUpdate.model_validate({"units": value})
+            UserUpdate.model_validate({"units": "imperial"})
 
         assert "units" in str(exc_info.value)
 
@@ -210,13 +206,6 @@ class TestUnitsPreference:
         assert written == {"name": "Ada Lovelace"}
         assert families == {"pressure": "imperial"}
 
-    def test_units_sets_every_family_before_the_body_s_own(self):
-        _, families = _unit_write(
-            UserUpdate.model_validate({"units": "imperial", "unit_preferences": {"temperature": "metric"}})
-        )
-
-        assert families == dict.fromkeys(UNIT_FAMILIES, "imperial") | {"temperature": "metric"}
-
     def test_an_empty_record_writes_nothing(self):
         assert account_update_values(UserUpdate.model_validate({"unit_preferences": {}})) == {}
 
@@ -226,7 +215,10 @@ class TestUnitsPreference:
             mock_crud.update = AsyncMock(return_value=None)
 
             result = await patch_user(
-                Mock(), UserUpdate.model_validate({"units": "imperial"}), current_user_dict, mock_db
+                Mock(),
+                UserUpdate.model_validate({"unit_preferences": {"depth": "imperial"}}),
+                current_user_dict,
+                mock_db,
             )
 
         assert result == {"message": "User updated"}

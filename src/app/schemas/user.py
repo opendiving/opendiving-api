@@ -1,7 +1,7 @@
 import uuid as uuid_pkg
 from datetime import datetime
 from enum import StrEnum
-from typing import Annotated, Any, ClassVar, Literal, Self, get_args
+from typing import Annotated, Any, ClassVar, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -45,9 +45,6 @@ class UnitPreferences(BaseModel):
 
 def _metric_everywhere() -> UnitPreferences:
     return UnitPreferences.model_validate({})
-
-
-DEPRECATED_UNITS_DESCRIPTION = "Deprecated: the depth family's system. Read unit_preferences"
 
 
 class UserBase(BaseModel):
@@ -95,12 +92,6 @@ class UserRead(PublicUUIDSchema):
         UnitPreferences,
         Field(default_factory=_metric_everywhere, description="The measurement system of each family"),
     ]
-    # Derived from `unit_preferences` for the clients built before it held every family; the
-    # column it once read is off the mapper.
-    units: Annotated[
-        StoredVocabulary,
-        Field(default=UnitSystem.METRIC, deprecated=True, description=DEPRECATED_UNITS_DESCRIPTION),
-    ]
     # Which dive-form fields this diver keeps hidden. Read on `GET /user` and carried by
     # `get_current_user`, so the form's first paint already omits them - which is the whole
     # reason this lives on the account rather than on the device. Same note as its two
@@ -117,11 +108,6 @@ class UserRead(PublicUUIDSchema):
     # `UserBootstrapCreateInternal`) and any promoted by hand - and false under an API key
     # whatever the column says, since a key's principal is never the operator.
     is_superuser: bool = False
-
-    @model_validator(mode="after")
-    def _units_follow_depth(self) -> Self:
-        self.units = self.unit_preferences.depth
-        return self
 
 
 class UserReadInternal(UserRead):
@@ -187,7 +173,6 @@ class UserUpdate(RejectsExplicitNulls):
         "gear_service_emails",
         "renewal_reminder_emails",
         "year_in_review_emails",
-        "units",
         "unit_preferences",
         "dive_form_hidden_fields",
     )
@@ -219,13 +204,6 @@ class UserUpdate(RejectsExplicitNulls):
     ]
     year_in_review_emails: Annotated[
         bool | None, Field(default=None, description="Email me a review of my diving year each January")
-    ]
-    # Accepted from the clients built before `unit_preferences` held every family. It sets all
-    # five, and any `unit_preferences` in the same body applies after it, so the earlier web
-    # build's quick choice, `{units, unit_preferences: {}}`, still lands on every family.
-    units: Annotated[
-        UnitSystem | None,
-        Field(default=None, deprecated=True, description="Deprecated: sets every family in unit_preferences"),
     ]
     # Merged into the stored record rather than replacing it, so a client changing one family
     # needs no read first, and two devices changing different families keep both changes.

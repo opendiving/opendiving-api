@@ -438,7 +438,7 @@ async def test_profile_permission_does_not_allow_preference_changes(
         mcp_http,
         tokens["access_token"],
         "tools/call",
-        {"name": "patch_user", "arguments": {"body": {"units": "imperial"}}},
+        {"name": "patch_user", "arguments": {"body": {"unit_preferences": {"depth": "imperial"}}}},
     )
     assert json.loads(response.json()["result"]["content"][0]["text"])["status"] == 422
     assert (
@@ -659,14 +659,13 @@ async def test_scoped_key_account_writes_require_all_provided_fields(
 ) -> None:
     headers = await browser(async_sessions, diver)
     key = await scoped_key(mcp_http, headers, ["profile:write"])
-    for body in [{"units": "imperial"}, {"name": "Allowed", "units": "imperial"}, {"is_superuser": True}]:
+    unit_override = {"unit_preferences": {"depth": "imperial"}}
+    for body in [unit_override, {"name": "Allowed"} | unit_override, {"is_superuser": True}]:
         response = await mcp_http.patch("/api/v1/user", json=body, headers=key)
         assert response.status_code == 403, response.text
     assert (await mcp_http.patch("/api/v1/user", json={"name": "Allowed"}, headers=key)).status_code == 200
     preferences = await scoped_key(mcp_http, headers, ["preferences:write"])
     assert (await mcp_http.patch("/api/v1/user", json={"name": "Forbidden"}, headers=preferences)).status_code == 403
-    unit_override = {"unit_preferences": {"depth": "imperial"}}
-    assert (await mcp_http.patch("/api/v1/user", json=unit_override, headers=key)).status_code == 403
     changed = await mcp_http.patch("/api/v1/user", json=unit_override, headers=preferences)
     assert changed.status_code == 200, changed.text
     reader = await scoped_key(mcp_http, headers, ["preferences:read"])
@@ -674,7 +673,7 @@ async def test_scoped_key_account_writes_require_all_provided_fields(
     assert stored.json()["unit_preferences"]["depth"] == "imperial"
     both = await scoped_key(mcp_http, headers, ["profile:write", "preferences:write"])
     assert (
-        await mcp_http.patch("/api/v1/user", json={"name": "Both", "units": "imperial"}, headers=both)
+        await mcp_http.patch("/api/v1/user", json={"name": "Both"} | unit_override, headers=both)
     ).status_code == 200
 
 

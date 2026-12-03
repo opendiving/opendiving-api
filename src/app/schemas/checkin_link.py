@@ -1,14 +1,14 @@
 import uuid as uuid_pkg
 from datetime import date, datetime
-from typing import Annotated, Self
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 # `checkin_link.total_dives` is a Postgres `integer`, and so is the `user_dive_stats` column the
 # logged count comes from.
 from ..core.schemas import POSTGRES_INTEGER_MAX, StoredVocabulary
 from .checkin_details import CheckinDetailsRead
-from .user import DEPRECATED_UNITS_DESCRIPTION, UnitPreferences, UnitSystem
+from .user import UnitPreferences
 
 
 class CheckinLinkCreate(BaseModel):
@@ -63,16 +63,6 @@ class CheckinDiver(CheckinDetailsRead):
     name: str
     portrait_sha256: str | None = None
     unit_preferences: UnitPreferences
-    # Derived, as on `UserRead`, for the clients built before `unit_preferences` was here.
-    units: Annotated[
-        StoredVocabulary,
-        Field(default=UnitSystem.METRIC, deprecated=True, description=DEPRECATED_UNITS_DESCRIPTION),
-    ]
-
-    @model_validator(mode="after")
-    def _units_follow_depth(self) -> Self:
-        self.units = self.unit_preferences.depth
-        return self
 
 
 class CheckinCertification(BaseModel):

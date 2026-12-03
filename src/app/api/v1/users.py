@@ -162,8 +162,7 @@ async def patch_user(
     """Partially update the caller's own profile.
 
     A field absent from the body is left as it is, and so is a measurement family absent
-    from `unit_preferences`: it changes the families it names, and `{}` changes nothing. The
-    deprecated `units` sets all five families, before any `unit_preferences` in the same body.
+    from `unit_preferences`: it changes the families it names, and `{}` changes nothing.
     The email is not among the fields: changing it takes the confirmation round-trip that
     starts at `POST /user/email-change/request`. The check-in details have
     `PATCH /user/checkin-details`. A `username` another account holds is a 422, and a

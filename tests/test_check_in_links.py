@@ -338,7 +338,7 @@ class TestAgainstPostgres:
             account = (await http.get("/api/v1/user")).json()
             summary = (await http.get(f"/api/v1/checkin/{token}")).json()["diver"]
             assert account["unit_preferences"] == summary["unit_preferences"] == stored
-            assert account["units"] == summary["units"] == stored["depth"]
+            assert "units" not in account and "units" not in summary
             return status
 
         assert await patch_and_read({"year_in_review_emails": False}) == 200
@@ -349,11 +349,9 @@ class TestAgainstPostgres:
         assert await patch_and_read({"unit_preferences": {}}) == 200
         for invalid in (None, {"depth": "cubits"}, {"unknown": "metric"}, {"pressure": None}):
             assert await patch_and_read({"unit_preferences": invalid}) == 422
-        # The quick choice of the web build before every family was on the account.
-        stored = dict.fromkeys(stored, "metric")
-        assert await patch_and_read({"units": "metric", "unit_preferences": {}}) == 200
-        stored = dict.fromkeys(stored, "imperial") | {"temperature": "metric"}
-        assert await patch_and_read({"units": "imperial", "unit_preferences": {"temperature": "metric"}}) == 200
+        assert await patch_and_read({"units": "imperial"}) == 422
+        stored = dict.fromkeys(stored, "imperial")
+        assert await patch_and_read({"unit_preferences": stored}) == 200
 
     @pytest.mark.asyncio
     async def test_the_summary_is_what_the_signed_in_endpoints_say(
@@ -429,7 +427,7 @@ class TestAgainstPostgres:
         account = UserRead.model_validate(await read_account(async_db, uuid=diver.uuid)).model_dump(mode="json")
         details = await http.get("/api/v1/user/checkin-details")
         assert summary["diver"] == details.json() | {
-            field: account[field] for field in ("name", "portrait_sha256", "unit_preferences", "units")
+            field: account[field] for field in ("name", "portrait_sha256", "unit_preferences")
         }
         assert summary["diver"].keys() == CheckinDiver.model_fields.keys()
         assert [contact["name"] for contact in summary["diver"]["emergency_contacts"]] == ["Sam", "Kim"]

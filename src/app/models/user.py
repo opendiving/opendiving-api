@@ -1,7 +1,7 @@
 import json
 import uuid as uuid_pkg
 
-from sqlalchemy import JSON, Boolean, Column, ForeignKey, Index, Integer, String, func
+from sqlalchemy import JSON, Boolean, ForeignKey, Index, Integer, String, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, declared_attr, mapped_column
 
@@ -16,10 +16,6 @@ METRIC_UNIT_PREFERENCES = dict.fromkeys(("depth", "pressure", "volume", "weight"
 
 class User(Base, PublicUUIDMixin, TimestampMixin, SoftDeleteMixin):
     __tablename__ = "user"
-    # Unmapped, and dropped a deploy later: DECISIONS.md, "A column the serving build maps is
-    # dropped a deploy after it is unmapped". `unit_preferences` holds every family, and nothing
-    # here reads or writes `units`.
-    __mapper_args__ = {"exclude_properties": ["units"]}
 
     id: Mapped[int] = mapped_column(autoincrement=True, primary_key=True, init=False)
 
@@ -131,5 +127,4 @@ class User(Base, PublicUUIDMixin, TimestampMixin, SoftDeleteMixin):
             # could fail to build on an existing instance. Uniqueness stays where it was; this
             # index only makes the lookup cheap.
             Index("ix_user_email_lower", func.lower(cls.email)),
-            Column("units", String(16), nullable=False, server_default="metric"),
         )

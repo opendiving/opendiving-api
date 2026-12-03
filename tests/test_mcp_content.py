@@ -219,11 +219,11 @@ async def test_profile_and_preference_views_are_disjoint_for_reads_and_writes(
         await rpc(mcp_http, preferences["access_token"], "tools/call", {"name": "read_preferences", "arguments": {}})
     )["data"]
     assert profile_read["email"] == diver.email
-    assert preferences_read["units"] == "metric"
+    assert preferences_read["unit_preferences"]["depth"] == "metric"
     assert set(profile_read).isdisjoint(preferences_read)
     for tokens, name, body in [
         (profile, "patch_user", {"name": "Updated Diver"}),
-        (preferences, "patch_preferences", {"units": "imperial"}),
+        (preferences, "patch_preferences", {"unit_preferences": {"depth": "imperial"}}),
     ]:
         response = await rpc(
             mcp_http, tokens["access_token"], "tools/call", {"name": name, "arguments": {"body": body}}
