@@ -325,7 +325,7 @@ class TestAgainstPostgres:
         assert answers == {(404, b'{"detail":"Not found"}', NO_STORE)}
 
     @pytest.mark.asyncio
-    async def test_a_patch_merges_unit_families_and_the_shared_depth_follows_them(
+    async def test_a_patch_merges_unit_families_and_the_shared_page_reads_them(
         self, db: Session, http: httpx.AsyncClient, sign_in: SignIn
     ) -> None:
         diver = create_user(db)
