@@ -306,6 +306,8 @@ FETCH_OWNED_ROUTES = [
         for method, extra in _CRUD_METHODS
     ),
     OwnedRoute("GET", "/api/v1/dive/{uuid}/neighbors", "src.app.api.v1.dives:crud_dives", "Dive not found"),
+    OwnedRoute("GET", "/api/v1/dive/{uuid}/merge-candidates", "src.app.api.v1.dives:crud_dives", "Dive not found"),
+    OwnedRoute("POST", "/api/v1/dive/{uuid}/keep-separate", "src.app.api.v1.dives:crud_dives", "Dive not found"),
     # The recordings and their files. Every one of them resolves the *dive* first and the
     # recording or file second, so someone else's dive uuid is a 404 before the `{rid}`/
     # `{fid}` in the path is looked at - which is what makes a second identifier here no
