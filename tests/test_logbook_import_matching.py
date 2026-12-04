@@ -380,10 +380,17 @@ def _dive(**members: Any) -> dict[str, Any]:
 
 
 # Another computer's record of fifty minutes.
-PERDIX = {
+PERDIX: dict[str, Any] = {
     "device": {"brand": "Shearwater Research, Inc", "model": "Perdix 3", "serial": "D9772626"},
     "started_at": "2026-09-08T15:17:38+03:00",
     "profile": {"duration": 3_000_000, "depth": {"times": [0, 1_500_000, 3_000_000], "values": [0, 1900, 0]}},
+}
+# The same, reading temperatures too: a profile a bottom temperature can be worked out from.
+WARMED = PERDIX | {
+    "profile": {
+        **PERDIX["profile"],
+        "temperature": {"times": [0, 1_500_000, 3_000_000], "values": [2620, 2140, 2300]},
+    }
 }
 
 
@@ -438,7 +445,7 @@ class TestADiveByItsTime:
         typed = _stored_dive(db, user, start=START + timedelta(minutes=2), submerged_time=3000, notes="Typed.")
 
         plan = await _apply(
-            async_db, user.id, _document(dives=[_dive(recordings=[PERDIX], notes="From the computer.")])
+            async_db, user.id, _document(dives=[_dive(recordings=[WARMED], notes="From the computer.")])
         )
 
         assert _counts(plan)["dives"] == (0, 0, 0, 1)
