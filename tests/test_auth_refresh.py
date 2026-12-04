@@ -62,6 +62,16 @@ def _request(cookies: dict[str, str]) -> Mock:
     return request
 
 
+def _auth_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """The records the endpoint itself logged.
+
+    `caplog` collects every logger that propagates to the root, and the rate limiter the
+    endpoint calls first warns once per process that it is not enforcing - so whether that
+    warning lands in a given test depends on which test reached it first in the worker.
+    """
+    return [record for record in caplog.records if record.name == AUTH_LOGGER]
+
+
 def _refresh_cookie(response: Response) -> str:
     """Reads the refresh token back out of `Set-Cookie`, the way a client will.
 
@@ -389,9 +399,9 @@ class TestRefreshTokenReuseLogging(SignedInAccount):
                 with pytest.raises(UnauthorizedException, match="Invalid refresh token."):
                     await refresh_access_token(_request({"refresh_token": spent}), Response(), mock_db)
 
-        assert len(caplog.records) == 1
-        assert caplog.records[0].levelno == logging.WARNING
-        message = caplog.records[0].getMessage()
+        (record,) = _auth_records(caplog)
+        assert record.levelno == logging.WARNING
+        message = record.getMessage()
         assert str(USER_UUID) in message
         assert "after it was revoked" in message
 
@@ -410,7 +420,7 @@ class TestRefreshTokenReuseLogging(SignedInAccount):
         ):
             await refresh_access_token(_request({"refresh_token": "not-a-jwt"}), Response(), mock_db)
 
-        assert caplog.records == []
+        assert _auth_records(caplog) == []
 
     @pytest.mark.asyncio
     async def test_the_response_is_identical_either_way(self, mock_db):

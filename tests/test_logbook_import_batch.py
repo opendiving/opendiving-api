@@ -1086,16 +1086,21 @@ class TestADeletedDiveIsNewToAnImport:
     again, is a new dive, and imported once more it is that dive."""
 
     @pytest.mark.parametrize(
-        ("file", "same_uuid"),
+        ("file", "held_elsewhere"),
         [
-            pytest.param(("dive.json", _unique_export()), True, id="a file whose bytes give its uuid"),
-            pytest.param(("dive.fit", OCEAN_FIT), False, id="a file whose dive takes a new uuid"),
+            pytest.param(("dive.json", _unique_export()), False, id="a file whose uuid nobody else holds"),
+            pytest.param(("dive.fit", OCEAN_FIT), True, id="a file whose uuid another account holds"),
         ],
     )
     @pytest.mark.asyncio
     async def test_a_dive_deleted_since_is_a_new_dive_and_then_that_dive(
-        self, volume: Any, async_db: AsyncSession, db: Session, file: tuple[str, bytes], same_uuid: bool
+        self, volume: Any, async_db: AsyncSession, db: Session, file: tuple[str, bytes], held_elsewhere: bool
     ) -> None:
+        if held_elsewhere:
+            # A FIT gives its dive no id, so the uuid derives from the file's digest and every
+            # account importing this fixture derives the same one. Seeded here rather than left
+            # to whichever test imported it earlier in the worker.
+            await _import(async_db, create_user(db), [file])
         diver = create_user(db)
         [created] = (await _import(async_db, diver, [file])).dives
         await _delete(async_db, created.uuid)
@@ -1106,7 +1111,7 @@ class TestADeletedDiveIsNewToAnImport:
 
         assert [(row.outcome, row.reason) for row in review.dives] == [(ImportDiveOutcome.NEW, None)]
         assert (again.outcome, again.reason) == (ImportDiveOutcome.NEW, None)
-        assert (again.uuid == created.uuid) is same_uuid
+        assert (again.uuid == created.uuid) is not held_elsewhere
         assert (once_more.outcome, once_more.uuid) == (ImportDiveOutcome.UNCHANGED, again.uuid)
         assert len(await _dive_ids(async_db, diver)) == 1
         assert await _count(async_db, DiveFile, diver) == 1
