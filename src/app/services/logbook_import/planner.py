@@ -399,6 +399,10 @@ class PlannedDiveFill:
     source_uuid: uuid_pkg.UUID
     values: dict[str, Any]
     children: dict[str, Any]
+    # Whether a recording of the document dive is the stored dive's primary - a second reading of
+    # it, or a record of it a file the account holds or a merge places - whose cylinders a pair
+    # by position may then be trusted to be (`fill_dive_mixtures`).
+    on_primary: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -3286,7 +3290,13 @@ class _Planner:
             self._keep_on_match(already)
             reached = {match.dive_id: match.dive_uuid for match in self._recording_matches[already:]}
             dive_id, dive_uuid = await self._earliest(reached)
-            self._fill_from(dive, record, mixtures, worked_out, dive_id=dive_id, dive_uuid=dive_uuid)
+            on_primary = any(
+                match.kind != "attach" and match.dive_id == dive_id and match.ordinal == 0
+                for match in self._recording_matches[already:]
+            )
+            self._fill_from(
+                dive, record, mixtures, worked_out, dive_id=dive_id, dive_uuid=dive_uuid, on_primary=on_primary
+            )
             return PlannedRecord(action=Action.SKIP, source_uuid=dive.uuid, uuid=record.uuid)
         if not matched:
             # Nothing placed a recording, so the time is all that is left to ask - and only of a
@@ -3344,6 +3354,7 @@ class _Planner:
         *,
         dive_id: int,
         dive_uuid: uuid_pkg.UUID,
+        on_primary: bool = False,
     ) -> None:
         """Land what a document dive says of itself on the stored dive it matched, which takes
         what it leaves empty.
@@ -3359,6 +3370,7 @@ class _Planner:
                 source_uuid=dive.uuid,
                 values={member: value for member, value in record.values.items() if member not in worked_out},
                 children=self._dive_children(dive, mixtures),
+                on_primary=on_primary,
             )
         )
 

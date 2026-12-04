@@ -2030,8 +2030,7 @@ class TestAFillNeverOverwrites:
 
 class TestAClearedValueStaysCleared:
     """The fill runs at an arrival and at nothing else, so a member the diver cleared after it
-    stays cleared through everything that re-reads bytes the dive already holds - but for an
-    import, under which a dive takes from what it matches whatever it leaves empty."""
+    stays cleared through everything that re-reads bytes the dive already holds."""
 
     FILES = TestASecondComputersCylinderValuesFillTheDive.FILES
 
@@ -2110,26 +2109,6 @@ class TestAClearedValueStaysCleared:
 
         cylinder = await _first_cylinder(async_db, dive_id)
         assert (cylinder.oxygen, cylinder.start_pressure, cylinder.end_pressure) == (33.0, None, None)
-
-    @pytest.mark.asyncio
-    async def test_the_same_files_imported_again_fill_it_again(
-        self, volume: Any, async_db: AsyncSession, db: Session
-    ) -> None:
-        """The cost of a matched dive taking what it leaves empty: an import cannot tell a value
-        the diver cleared from one never recorded."""
-        diver = create_user(db)
-        await _import(async_db, diver, self.FILES)
-        [dive_id] = await _dive_ids(async_db, diver)
-        filled = await _first_cylinder(async_db, dive_id)
-        await async_db.execute(
-            update(DiveMixture).where(DiveMixture.id == filled.id).values(start_pressure=None, end_pressure=None)
-        )
-        await async_db.commit()
-
-        await _import(async_db, diver, self.FILES)
-
-        cylinder = await _first_cylinder(async_db, dive_id)
-        assert (cylinder.start_pressure, cylinder.end_pressure) == (207.34, 44.03)
 
 
 def _logged(db: Session, user: User, number: int, start: datetime) -> Dive:

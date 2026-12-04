@@ -969,8 +969,9 @@ class _Writer:
         Returns how many it stored.
 
         The archive's and the imported file alike, unread, as an archive's files of a fill are:
-        nothing of the recording or its dive is filled or re-derived from a reading of one
-        record of a merged dive, and the worker reads their fixes as it reads any unread file.
+        nothing of the recording is filled or re-derived from a reading of one record of a merged
+        dive, and the worker reads their fixes as it reads any unread file. What the document says
+        of the dive itself is `_write_dive_fills`'.
         """
         if match.recording_id is None:  # pragma: no cover - a `belong` always names one
             return 0
@@ -1096,7 +1097,8 @@ class _Writer:
 
         The fixes go through `fill_tech_scalars`, which writes none to a dive holding a file read
         for them; the cylinders, where the dive has none, are the document's list, and otherwise
-        fill the blanks of the rows they pair with (`fill_dive_mixtures`) - unless a recording of
+        fill the blanks of the rows they pair with (`fill_dive_mixtures`, a pair by position trusted
+        only from a reading of the primary recording) - unless a recording of
         the same document dive already paired them with the dive's own. An average depth that
         would sit below the dive's maximum is not taken, nor a maximum above its average.
         """
@@ -1153,7 +1155,12 @@ class _Writer:
         rows = children.get("mixtures") or []
         if rows and (fill.source_uuid, dive_id) not in self._paired:
             if await _holds(self._db, DiveMixture, dive_id):
-                await fill_dive_mixtures(self._db, dive_id=dive_id, parsed=[DiveMixtureSchema(**row) for row in rows])
+                await fill_dive_mixtures(
+                    self._db,
+                    dive_id=dive_id,
+                    parsed=[DiveMixtureSchema(**row) for row in rows],
+                    primary=fill.on_primary,
+                )
             else:
                 mixtures = [DiveMixtureCreate(**row) for row in rows]
                 await replace_mixtures_for_dive(

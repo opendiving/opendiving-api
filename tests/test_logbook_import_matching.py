@@ -632,6 +632,24 @@ class TestAMatchedDiveFillsWhatItLeavesEmpty:
         assert (row.outcome, row.uuid) == (ImportDiveOutcome.UNCHANGED, stored.uuid)
 
     @pytest.mark.asyncio
+    async def test_a_value_cleared_since_fills_again_from_the_same_document(
+        self, db: Session, async_db: AsyncSession
+    ) -> None:
+        """The accepted cost of a matched dive taking what it leaves empty: an import cannot tell
+        a value the diver cleared from one never recorded."""
+        user = create_user(db)
+        stored = _stored_dive(db, user)
+        document = _document(dives=[_dive(visibility=20)])
+        await _apply(async_db, user.id, document)
+        await async_db.execute(update(Dive).where(Dive.id == stored.id).values(visibility=None))
+        await async_db.commit()
+
+        await _apply(async_db, user.id, document)
+
+        [dive] = await _dives(async_db, user)
+        assert dive.visibility == 20
+
+    @pytest.mark.asyncio
     async def test_of_the_dives_a_documents_recordings_reach_the_earliest_takes_its_members(
         self, db: Session, async_db: AsyncSession
     ) -> None:

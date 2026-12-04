@@ -988,14 +988,18 @@ async def _write_fills(db: AsyncSession, fills: Mapping[int, Mapping[str, float]
         await db.execute(update(DiveMixture).where(DiveMixture.id == row_id).values(**values))
 
 
-async def fill_dive_mixtures(db: AsyncSession, *, dive_id: int, parsed: Sequence[DiveMixtureSchema]) -> None:
+async def fill_dive_mixtures(
+    db: AsyncSession, *, dive_id: int, parsed: Sequence[DiveMixtureSchema], primary: bool
+) -> None:
     """Fill the dive's rows from a document dive an import matched to it.
 
     The import writer's, for a dive that already holds cylinders, whichever of its recordings
     the match reached. A match that brings its file fills through `rederive_recording` instead,
     and an attach through `relabel_gas_numbers`. A value the diver cleared fills again when the
     same document is imported again, which is the cost of a matched dive taking what it leaves
-    empty.
+    empty. `primary` says the document is a second reading of the dive's primary recording,
+    whose rows came from that recording's file, so a pair by position is trusted; any other
+    match's is a guess (`fill_from_pair`).
 
     Read-then-write rather than a `COALESCE` per column, unlike `fill_tech_scalars`, because
     the pairing is only visible to Python. There is no race to lose: every caller is inside a
@@ -1005,7 +1009,14 @@ async def fill_dive_mixtures(db: AsyncSession, *, dive_id: int, parsed: Sequence
 
     if not parsed:
         return
-    await _write_fills(db, primary_fills(parsed, await get_mixtures_for_dive(db=db, dive_id=dive_id)))
+    stored = await get_mixtures_for_dive(db=db, dive_id=dive_id)
+    if primary:
+        await _write_fills(db, primary_fills(parsed, stored))
+        return
+    pairs, _ = pair_cylinders(parsed, stored)
+    await _write_fills(
+        db, {pair.row.id: values for pair in pairs if (values := fill_from_pair(pair, trust_position=False))}
+    )
 
 
 @dataclass(frozen=True, slots=True)

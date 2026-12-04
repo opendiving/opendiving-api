@@ -6414,10 +6414,11 @@ A document dive landing on a stored dive by anything but its identifier - its ti
 recording placed - is not created; the stored dive takes each member it leaves empty
 (`PlannedDiveFill`): what the document states, never a figure worked out from its profile. A list is
 taken whole or not at all; start, dive time and number never change; fixes fill only while no file
-is read for them; cylinders pair as `fill_dive_mixtures` pairs them unless a recording's write did.
-Recordings reaching several dives fill the earliest; a dive created beside an unplaced recording
-fills nothing. The cost, accepted: a value the diver cleared fills again on a re-import. Rejected:
-filling only on a time match, which drops a recording-matched dive's notes.
+is read for them; cylinders pair as `fill_dive_mixtures` pairs them, a position trusted only on the
+primary, unless a recording's write did. Recordings reaching several dives fill the earliest; a dive
+created beside an unplaced recording fills nothing. The cost, accepted: a value the diver cleared
+fills again on a re-import. Rejected: filling only on a time match, which drops a recording-matched
+dive's notes.
 
 ## The profile's provenance is published as a closed enum, not as `parser_key`
 
