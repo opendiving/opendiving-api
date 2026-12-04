@@ -476,8 +476,29 @@ class TestADiveByItsTime:
         )
         [recording] = (await async_db.execute(select(DiveRecording).where(DiveRecording.dive_id == dive.id))).scalars()
         assert (recording.ordinal, recording.device_serial) == (0, "D9772626")
-        # Worked out from the profile where the document states nothing, and so not the dive's.
-        assert (dive.avg_depth, dive.bottom_temperature) == (None, None)
+        # Worked out from the profile where the document states nothing, and taken where the dive
+        # has none, each with the note that says how.
+        assert dive.avg_depth is not None and dive.bottom_temperature == 21.4
+        derived = [note.message for note in plan.notes if note.code is ImportNoteCode.VALUE_DERIVED]
+        assert derived == [
+            "This dive had no average depth, so it took the mean depth of the imported recording's profile over "
+            "the time it spends deeper than 1.2 m.",
+            "This dive had no bottom temperature, so it took the coldest reading of the imported recording's profile.",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_dive_logged_by_hand_with_its_own_figures_takes_no_worked_out_one(
+        self, db: Session, async_db: AsyncSession
+    ) -> None:
+        user = create_user(db)
+        typed = _stored_dive(
+            db, user, start=START + timedelta(minutes=2), max_depth=19.0, avg_depth=11.0, bottom_temperature=24.0
+        )
+
+        plan = await _apply(async_db, user.id, _document(dives=[_dive(recordings=[WARMED])]))
+
+        [dive] = await _dives(async_db, user)
+        assert (dive.id, dive.avg_depth, dive.bottom_temperature) == (typed.id, 11.0, 24.0)
         assert ImportNoteCode.VALUE_DERIVED not in _codes(plan)
 
     @pytest.mark.asyncio

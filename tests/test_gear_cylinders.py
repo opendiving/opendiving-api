@@ -240,6 +240,7 @@ class TestARecordingAttach:
         )
         monkeypatch.setattr(dives_module, "get_recordings_for_dives", AsyncMock(return_value={3: [recording]}))
         monkeypatch.setattr(dives_module, "recalculate_gear_dive_counts", recount)
+        monkeypatch.setattr(dives_module, "_after_recordings_write", AsyncMock())
 
         await dives_module.write_dive_recording(
             request=MagicMock(), uuid=uuid7(), current_user=owner, db=MagicMock(), file=MagicMock(), file_token="t"

@@ -58,8 +58,9 @@ def _user(db: Session) -> int:
 
 
 def _stored_recording(db: Session, user_id: int) -> tuple[str, str]:
-    """One recording holding one file, at `_RECORDED` and `_UPLOADED`: their uuids. The dive is
-    written by the revision's own columns, which a later revision's model can outgrow."""
+    """One recording holding one file, at `_RECORDED` and `_UPLOADED`: their uuids. The dive and
+    the recording are written by the revision's own columns, which a later revision's model can
+    outgrow."""
     dive_id = db.execute(
         text(
             "INSERT INTO dive (user_id, dive_number, start_time, submerged_time, notes, uuid, created_at, is_deleted) "
@@ -67,13 +68,16 @@ def _stored_recording(db: Session, user_id: int) -> tuple[str, str]:
         ),
         {"user_id": user_id, "start": _RECORDED, "uuid": uuid7()},
     ).scalar_one()
-    recording = models.DiveRecording(dive_id=dive_id, user_id=user_id, ordinal=0, start_time=_RECORDED)
-    db.add(recording)
-    db.flush()
-    recording.created_at = _RECORDED
+    recording_id, recording_uuid = db.execute(
+        text(
+            "INSERT INTO dive_recording (dive_id, user_id, ordinal, start_time, uuid, created_at) "
+            "VALUES (:dive_id, :user_id, 0, :start, :uuid, :start) RETURNING id, uuid"
+        ),
+        {"dive_id": dive_id, "user_id": user_id, "start": _RECORDED, "uuid": uuid7()},
+    ).one()
     file = models.DiveFile(
         user_id=user_id,
-        recording_id=recording.id,
+        recording_id=recording_id,
         dive_id=dive_id,
         sha256="c" * 64,
         content_type="application/octet-stream",
@@ -86,7 +90,7 @@ def _stored_recording(db: Session, user_id: int) -> tuple[str, str]:
     )
     db.add(file)
     db.commit()
-    return str(recording.uuid), str(file.uuid)
+    return str(recording_uuid), str(file.uuid)
 
 
 def _review(*recordings: tuple[Any, list[Any]]) -> dict[str, Any]:

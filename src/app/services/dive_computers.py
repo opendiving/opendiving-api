@@ -181,16 +181,37 @@ async def show_first_by_default(db: AsyncSession, *, user_id: int, dive_id: int,
     if incoming is None or current is None or incoming == current:
         return None
 
-    placed = await stored_order(db, user_id=user_id)
-    if incoming in placed or current in placed:
-        first = incoming in placed and (current not in placed or placed.index(incoming) < placed.index(current))
-    else:
-        recorded = await _recorded(db, user_id=user_id)
-        first = incoming in recorded and current in recorded and recorded[incoming].first < recorded[current].first
-    if not first:
+    if not await _stands_before(db, user_id=user_id, incoming=incoming, current=current):
         return None
     await make_primary(db, recording_id=recording_id, dive_id=dive_id)
     return int(added.ordinal)
+
+
+async def first_in_order(db: AsyncSession, *, user_id: int, serials: Sequence[str | None]) -> int:
+    """Which of these serials names the computer standing first in the order in force, by its
+    index: each compared as `show_first_by_default` compares two, so the first given stays first
+    unless another carrying a serial stands before it."""
+    first = 0
+    for index in range(1, len(serials)):
+        incoming, current = folded_serial(serials[index]), folded_serial(serials[first])
+        if (
+            incoming is not None
+            and current is not None
+            and incoming != current
+            and await _stands_before(db, user_id=user_id, incoming=incoming, current=current)
+        ):
+            first = index
+    return first
+
+
+async def _stands_before(db: AsyncSession, *, user_id: int, incoming: str, current: str) -> bool:
+    """Whether one folded serial's computer stands before another's: by the order the diver
+    placed where either is in it, and otherwise by which the account recorded first."""
+    placed = await stored_order(db, user_id=user_id)
+    if incoming in placed or current in placed:
+        return incoming in placed and (current not in placed or placed.index(incoming) < placed.index(current))
+    recorded = await _recorded(db, user_id=user_id)
+    return incoming in recorded and current in recorded and recorded[incoming].first < recorded[current].first
 
 
 @dataclass(frozen=True, slots=True)

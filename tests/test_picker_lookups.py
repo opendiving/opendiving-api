@@ -152,6 +152,7 @@ class TestEveryDiveWriteDropsTheContactAndCourseLookups:
         assert {"invalidate_contact_caches", "invalidate_course_caches"} <= routes["_after_dive_write"]
         assert {name for name, calls in routes.items() if "_after_dive_write" in calls} == {
             "_read_logged_dive",
+            "_after_recordings_write",
             "patch_dive",
             "erase_dive",
             "merge_dives",

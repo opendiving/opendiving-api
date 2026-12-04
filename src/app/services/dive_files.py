@@ -89,6 +89,7 @@ from .dive_reader import (
     start_of,
 )
 from .libdivecomputer import LIBDIVECOMPUTER, Descriptor, descriptor_of_columns
+from .recording_clocks import settle_clocks
 from .recording_shape import gate_figures
 from .storage_usage import ensure_room, storage_limit_bytes
 
@@ -1220,8 +1221,12 @@ async def store_recording_file(
             files=files,
             extraction=recording_extraction,
         )
-        if matched is None:
-            await show_first_by_default(db, user_id=user_id, dive_id=dive_id, recording_id=recording_id)
+        if matched is None and (
+            await show_first_by_default(db, user_id=user_id, dive_id=dive_id, recording_id=recording_id) is not None
+        ):
+            # Another recording is the one shown by default, which can make it the one the dive's
+            # clocks are measured against.
+            await settle_clocks(db, dive_id=dive_id)
         await derive_dive_fixes(db, dive_id=dive_id, clear=True)
         await db.commit()
     except IntegrityError as exc:
@@ -1496,7 +1501,32 @@ async def rederive_recording(
     (`_keeps_stored_profile`), and with it the labels and the gate figures it was stored with:
     the dive's cylinders still fill at an arrival, but are never renumbered onto the files'
     labels, and the readouts only fill.
+
+    **The dive's clocks are settled last** (`settle_clocks`), whichever of these it was: the
+    recording's samples or start may have changed under them.
     """
+    await _rederive(
+        db,
+        recording_id=recording_id,
+        dive_id=dive_id,
+        ordinal=ordinal,
+        change=change,
+        files=files,
+        extraction=extraction,
+    )
+    await settle_clocks(db, dive_id=dive_id)
+
+
+async def _rederive(
+    db: AsyncSession,
+    *,
+    recording_id: int,
+    dive_id: int,
+    ordinal: int,
+    change: RecordingChange,
+    files: Sequence[LoadedDiveFile],
+    extraction: RecordingExtraction,
+) -> None:
     arrival = change is RecordingChange.JOINED or (change is RecordingChange.CREATED and ordinal != 0)
     existing = await get_existing_profile(db, recording_id=recording_id)
     if _keeps_stored_profile(existing, extraction):
@@ -1949,6 +1979,7 @@ async def delete_dive_file(db: AsyncSession, *, file_id: int, commit: bool = Tru
             pass
         else:
             await dive_recordings.delete_recording(db, recording_id=row.recording_id, dive_id=row.dive_id, commit=False)
+            await settle_clocks(db, dive_id=row.dive_id)
     await derive_dive_fixes(db, dive_id=row.dive_id, clear=True)
 
     if commit:

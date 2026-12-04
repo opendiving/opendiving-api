@@ -17,11 +17,14 @@ row between the dive and its files that makes all three representable.
 
 import logging
 import uuid as uuid_pkg
-from collections.abc import Mapping, Sequence
+from bisect import bisect_right
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 
+from divejson import IN_WATER_DEPTH
+from pydantic import ValidationError
 from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import Subquery
@@ -41,10 +44,10 @@ from ..schemas.dive import (
     RecordingReadouts,
     Salinity,
 )
-from ..schemas.dive_profile import MILLISECONDS_PER_SECOND
+from ..schemas.dive_profile import DEPTH_SCALE, MILLISECONDS_PER_SECOND, DepthOutline
 from ..schemas.parsed_dive import ParsedDecoModel, ParsedDevice
 from . import blob_store
-from .dive_profiles import MERGE_PARSER_KEY, get_profile_infos_for_recordings
+from .dive_profiles import MERGE_PARSER_KEY, ProfileSeries, dive_end_time, get_profile_infos_for_recordings
 
 logger = logging.getLogger(__name__)
 
@@ -307,6 +310,10 @@ class RecordingFacts:
 
     `merged` is a stored side's too: its profile is the merge action's (`MERGE_PARSER_KEY`),
     which `is_same_recording` holds to its span clause.
+
+    `clock_ahead` is a stored side's as well: how far its computer's clock read ahead of its dive's
+    time (`recording_clocks.settle_clocks`), which only placing it in time reads. Every gate
+    compares the start the computer wrote.
     """
 
     device: DeviceIdentity
@@ -316,6 +323,7 @@ class RecordingFacts:
     max_depth: float | None = None
     sampled_span: int | None = None
     merged: bool = False
+    clock_ahead: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -494,6 +502,252 @@ def same_dive_window(left_duration: int | None, right_duration: int | None) -> f
     return max(STRICT_START_FLOOR, max(left_duration or 0, right_duration or 0) / 2)
 
 
+# ---------------------------------------------------------------- one dive by its profile
+
+# What either of two computers' records of one dive may hold that the other does not, in seconds:
+# one that woke late or logged on at the surface. The two spans differ by no more, either.
+PROFILE_MARGIN = 600
+# The share of the time either computer is in the water over which the two depth lines must agree
+# within the strict gate's depth tolerance. Short of all of it, so a sensor's spike or a sample
+# interval laid over a fast descent does not part one dive in two.
+PROFILE_AGREEMENT = 0.95
+# Seconds between the points two lines are compared at, while the shift that lays one over the
+# other is sought; that shift is then refined to the second.
+PROFILE_STEP = 10
+# A line whose middle half in the water stays within this, in centimetres, has nothing in it to
+# match: two pool sessions are the same flat line whatever their dates.
+FEATURELESS_RANGE_CM = 100
+# Half the smallest step a time zone or summer time moves a clock by, in seconds: a clock the
+# profiles put less than this from another is drawn as it reads, and one further is corrected.
+CLOCK_CORRECTION_FLOOR = 450
+# The outline's resolution is coarser than the samples', so the outline is asked loosely and
+# only to save reading samples: a deepest reading per slice sits deeper than the line through it.
+_OUTLINE_TOLERANCE_FACTOR = 2
+_OUTLINE_AGREEMENT = 0.8
+_IN_WATER_CM = float(IN_WATER_DEPTH) * DEPTH_SCALE
+# The largest `dive_recording.clock_ahead` holds.
+_CLOCK_AHEAD_LIMIT = 2**31 - 1
+
+
+def depth_tolerance_cm(left_max: float, right_max: float) -> float:
+    """The strict gate's depth tolerance for two recordings' deepest readings, in centimetres."""
+    return max(STRICT_DEPTH_ABSOLUTE, max(left_max, right_max) * STRICT_DEPTH_FRACTION) * DEPTH_SCALE
+
+
+def is_featureless(depth: ProfileSeries) -> bool:
+    """Whether a depth line stays within a metre over the middle half of its time in the water.
+
+    The time in the water runs from the first reading deeper than `IN_WATER_DEPTH` to where the
+    dive ends (`dive_end_time`). A line never in the water is featureless too.
+    """
+    entered = next((at for at, value in zip(depth.t, depth.v, strict=True) if value > _IN_WATER_CM), None)
+    if entered is None:
+        return True
+    left = dive_end_time(depth) or depth.t[-1]
+    if left <= entered:
+        return True
+    quarter = (left - entered) / 4
+    low, high = entered + quarter, left - quarter
+    middle: list[float] = [value for at, value in zip(depth.t, depth.v, strict=True) if low <= at <= high]
+    middle.extend(value for at in (low, high) if (value := _depth_at(depth, at)) is not None)
+    return max(middle) - min(middle) <= FEATURELESS_RANGE_CM
+
+
+def _depth_at(depth: ProfileSeries, at: float) -> float | None:
+    """The line's depth at `at` milliseconds, straight between the readings either side; `None`
+    outside its readings."""
+    if not depth.t or at < depth.t[0] or at > depth.t[-1]:
+        return None
+    index = bisect_right(depth.t, at)
+    if index >= len(depth.t):
+        return depth.v[-1]
+    before, after = depth.t[index - 1], depth.t[index]
+    return depth.v[index - 1] + (depth.v[index] - depth.v[index - 1]) * (at - before) / (after - before)
+
+
+@dataclass(frozen=True, slots=True)
+class _Grid:
+    """A depth line read every `PROFILE_STEP`: `values[i]` is its depth at `(first + i)` steps."""
+
+    first: int
+    values: list[float]
+
+
+def _grid(depth: ProfileSeries) -> _Grid:
+    step = PROFILE_STEP * MILLISECONDS_PER_SECOND
+    first = -(-depth.t[0] // step)
+    last = depth.t[-1] // step
+    return _Grid(first=first, values=[_depth_at(depth, index * step) or 0.0 for index in range(first, last + 1)])
+
+
+def _within_margin(left: ProfileSeries, right: ProfileSeries, shift: float, margin: float) -> bool:
+    """Whether, with `right`'s own 0 laid at `shift` milliseconds on `left`'s axis, neither line
+    records more than `margin` milliseconds outside the other."""
+    overlap = min(left.t[-1], right.t[-1] + shift) - max(left.t[0], right.t[0] + shift)
+    return overlap > 0 and max(left.t[-1] - left.t[0], right.t[-1] - right.t[0]) - overlap <= margin
+
+
+def _score(
+    pairs: Iterable[tuple[float, float]], tolerance: float, scales: tuple[float, float]
+) -> tuple[float, float] | None:
+    """The share of the points where either line is in the water at which the two agree within
+    `tolerance`, and how closely they agree there; `None` where neither is ever in the water.
+
+    How closely is the mean difference of the two lines each over its own deepest reading
+    (`scales`), so a computer that reads a few percent deeper, set for other water, does not pull
+    the shift towards where its deeper line happens to sit nearer the other.
+    """
+    counted = agreeing = 0
+    total = 0.0
+    left_scale, right_scale = scales
+    for left, right in pairs:
+        if max(left, right) <= _IN_WATER_CM:
+            continue
+        counted += 1
+        total += abs(left / left_scale - right / right_scale)
+        agreeing += abs(left - right) <= tolerance
+    return None if counted == 0 else (agreeing / counted, -total / counted)
+
+
+def lay_over(
+    left: ProfileSeries,
+    right: ProfileSeries,
+    *,
+    tolerance: float,
+    agreement: float = PROFILE_AGREEMENT,
+    margin: float = PROFILE_MARGIN * MILLISECONDS_PER_SECOND,
+) -> float | None:
+    """Where `right`'s own 0 lies on `left`'s axis, in seconds, at the shift that lays the two
+    depth lines over each other best; `None` where at no shift are they the same line.
+
+    The same line: neither records more than `margin` outside the other, and at no less than
+    `agreement` of the points where either is in the water their depths are within `tolerance`
+    centimetres. Of the shifts that qualify the one agreeing at the most points wins, then the one
+    whose mean difference is least. Sought every `PROFILE_STEP` over each line read at that step,
+    then to the second around the best, at the step's points.
+    """
+    step = PROFILE_STEP * MILLISECONDS_PER_SECOND
+    left_grid, right_grid = _grid(left), _grid(right)
+    scales = (float(max(max(left.v), 1)), float(max(max(right.v), 1)))
+    best: tuple[tuple[float, float], int] | None = None
+    lowest = (left.t[0] - right.t[-1]) // step
+    for offset in range(lowest, left.t[-1] // step - right.t[0] // step + 2):
+        if not _within_margin(left, right, offset * step, margin):
+            continue
+        start = max(left_grid.first, right_grid.first + offset)
+        end = min(left_grid.first + len(left_grid.values), right_grid.first + offset + len(right_grid.values))
+        score = _score(
+            (
+                (left_grid.values[index - left_grid.first], right_grid.values[index - offset - right_grid.first])
+                for index in range(start, end)
+            ),
+            tolerance,
+            scales,
+        )
+        if score is not None and (best is None or score > best[0]):
+            best = (score, offset * step)
+    if best is None:
+        return None
+
+    coarse = best[1]
+    for shift in range(coarse - step + MILLISECONDS_PER_SECOND, coarse + step, MILLISECONDS_PER_SECOND):
+        if shift == coarse or not _within_margin(left, right, shift, margin):
+            continue
+        points = range(max(left.t[0], right.t[0] + shift), min(left.t[-1], right.t[-1] + shift) + 1, step)
+        score = _score(
+            (
+                (depth_left, depth_right)
+                for at in points
+                if (depth_left := _depth_at(left, at)) is not None
+                and (depth_right := _depth_at(right, at - shift)) is not None
+            ),
+            tolerance,
+            scales,
+        )
+        if score is not None and score > best[0]:
+            best = (score, shift)
+    (share, _), shift = best
+    return shift / MILLISECONDS_PER_SECOND if share >= agreement else None
+
+
+def same_dive_by_profile(
+    left: RecordingFacts, left_depth: ProfileSeries | None, right: RecordingFacts, right_depth: ProfileSeries | None
+) -> float | None:
+    """Whether two computers' recordings are one dive by their depth lines, whatever their clocks
+    say - and if so where `right`'s own 0 lies on `left`'s axis, in seconds.
+
+    Two devices that differ (`devices_differ`), each with depth readings, whose spans differ by
+    `PROFILE_MARGIN` or less and whose deepest readings are within the strict gate's tolerance,
+    neither line featureless (`is_featureless`), and one laid over the other agreeing
+    (`lay_over`). The starts play no part: what decides how far a pass looks is its own rule.
+    """
+    if not devices_differ(left.device, right.device):
+        return None
+    if left_depth is None or right_depth is None or len(left_depth.t) < 2 or len(right_depth.t) < 2:
+        return None
+    if abs(_span(left, left_depth) - _span(right, right_depth)) > PROFILE_MARGIN:
+        return None
+    left_max, right_max = max(left_depth.v) / DEPTH_SCALE, max(right_depth.v) / DEPTH_SCALE
+    if not _within_depth(left_max, right_max):
+        return None
+    if is_featureless(left_depth) or is_featureless(right_depth):
+        return None
+    return lay_over(left_depth, right_depth, tolerance=depth_tolerance_cm(left_max, right_max))
+
+
+def _span(facts: RecordingFacts, depth: ProfileSeries) -> float:
+    """A recording's span in seconds: its gate figure, or its depth line's where it has none."""
+    return facts.duration if facts.duration is not None else depth.t[-1] / MILLISECONDS_PER_SECOND
+
+
+def outlines_could_agree(left: DepthOutline, right: DepthOutline, *, tolerance: float) -> bool:
+    """Whether two stored outlines could be one depth line, asked before either's samples are read.
+
+    `lay_over` over the outlines as lines of their slices, with twice the tolerance, a lower
+    agreement and a slice's width more of margin on either side, so a pair `same_dive_by_profile`
+    would take is never refused here.
+    """
+    left_line, right_line = _outline_line(left), _outline_line(right)
+    slack = max(left.span / len(left.values), right.span / len(right.values))
+    return (
+        lay_over(
+            left_line,
+            right_line,
+            tolerance=tolerance * _OUTLINE_TOLERANCE_FACTOR,
+            agreement=_OUTLINE_AGREEMENT,
+            margin=PROFILE_MARGIN * MILLISECONDS_PER_SECOND + 2 * slack,
+        )
+        is not None
+    )
+
+
+def _outline_line(outline: DepthOutline) -> ProfileSeries:
+    """An outline as a line through the middle of each of its slices."""
+    width = outline.span / len(outline.values)
+    return ProfileSeries(t=[round(width * (index + 0.5)) for index in range(len(outline.values))], v=outline.values)
+
+
+def clock_ahead_by_profile(left: RecordingFacts, right: RecordingFacts, shift: float) -> float | None:
+    """How many seconds `right`'s clock read ahead of `left`'s, given where the profiles lay
+    `right`'s own 0 on `left`'s axis; `None` where either states no start. On one clock
+    (`signed_delta_seconds`)."""
+    if left.start_time is None or right.start_time is None:
+        return None
+    return (
+        signed_delta_seconds(right.start_time, right.utc_offset_minutes, left.start_time, left.utc_offset_minutes)
+        - shift
+    )
+
+
+def corrected(seconds: float | None) -> int:
+    """A clock difference as `clock_ahead` stores it: whole seconds from `CLOCK_CORRECTION_FLOOR`
+    either way, and 0 below it, where there is none, or past what the column holds - a clock
+    sixty-eight years off is no clock, and a document's starts can say anything."""
+    if seconds is None or not CLOCK_CORRECTION_FLOOR <= abs(seconds) <= _CLOCK_AHEAD_LIMIT:
+        return 0
+    return round(seconds)
+
+
 def starts_on_dive_axis(recordings: Sequence[RecordingFacts]) -> list[int | None]:
     """Where each of one dive's recordings, in ordinal order, starts on the axis they share.
 
@@ -501,7 +755,9 @@ def starts_on_dive_axis(recordings: Sequence[RecordingFacts]) -> list[int | None
     earliest reads 0 and none reads below it; `None` for a recording that cannot be placed.
     Only a recording with samples (`sampled_span`) and a start can be. The first such by
     ordinal is the anchor, and every other is placed by its delta to the anchor alone,
-    provided that delta is inside the same-dive window.
+    provided that delta is inside the same-dive window. Each start is taken less its
+    `clock_ahead`, so a computer whose clock the profiles corrected lies where its line agrees
+    with the others'.
 
     Against one anchor rather than pairwise: two non-anchor recordings whose offsets differ
     can disagree between their instant and wall-clock deltas, and three compared pairwise can
@@ -509,7 +765,7 @@ def starts_on_dive_axis(recordings: Sequence[RecordingFacts]) -> list[int | None
     position.
     """
     timed = [
-        (index, recording.start_time, recording)
+        (index, recording.start_time - timedelta(seconds=recording.clock_ahead), recording)
         for index, recording in enumerate(recordings)
         if recording.sampled_span is not None and recording.start_time is not None
     ]
@@ -583,6 +839,7 @@ def _facts(row: object) -> RecordingFacts:
         max_depth=row.max_depth,  # type: ignore[attr-defined]
         sampled_span=row.sampled_span,  # type: ignore[attr-defined]
         merged=row.parser_key == MERGE_PARSER_KEY,  # type: ignore[attr-defined]
+        clock_ahead=getattr(row, "clock_ahead", 0),
     )
 
 
@@ -646,6 +903,143 @@ async def load_candidates(
         )
         for row in await db.execute(stmt)
     ]
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileCandidate:
+    """A stored recording the profile rule may match against, with its stored outline."""
+
+    recording: RecordingCandidate
+    outline: DepthOutline | None
+
+
+async def load_profile_candidates(
+    db: AsyncSession,
+    *,
+    user_id: int,
+    duration: int,
+    max_depth: float,
+    around: datetime | None = None,
+    exclude_dive_ids: Sequence[int] = (),
+) -> list[ProfileCandidate]:
+    """This account's recordings with samples whose span and deepest reading the profile rule
+    admits beside these, with a start - within the candidate window of `around` where one is
+    given - on a dive not excluded.
+
+    **The two figures are compared here, in the database**, so a pass that sets the clock aside
+    reads only the recordings that could be the same dive, and of those only the outline; the
+    samples are read later, for the few whose outline could be the same line.
+    """
+    tolerance = func.greatest(
+        STRICT_DEPTH_ABSOLUTE, func.greatest(DiveRecording.max_depth, max_depth) * STRICT_DEPTH_FRACTION
+    )
+    stmt = (
+        select(
+            DiveRecording.id,
+            DiveRecording.uuid,
+            DiveRecording.dive_id,
+            DiveRecording.ordinal,
+            DiveRecording.device_brand,
+            DiveRecording.device_model,
+            DiveRecording.device_serial,
+            DiveRecording.device_dive_number,
+            DiveRecording.start_time,
+            DiveRecording.utc_offset_minutes,
+            DiveRecording.duration,
+            DiveRecording.max_depth,
+            DiveRecording.clock_ahead,
+            DiveProfile.duration.label("sampled_span"),
+            DiveProfile.parser_key,
+            DiveProfile.depth_outline,
+            Dive.uuid.label("dive_uuid"),
+            Dive.dive_number,
+        )
+        .join(Dive, Dive.id == DiveRecording.dive_id)
+        .join(DiveProfile, DiveProfile.recording_id == DiveRecording.id)
+        .where(
+            DiveRecording.user_id == user_id,
+            DiveRecording.start_time.is_not(None),
+            DiveRecording.duration.between(duration - PROFILE_MARGIN, duration + PROFILE_MARGIN),
+            func.abs(DiveRecording.max_depth - max_depth) <= tolerance,
+        )
+        .order_by(DiveRecording.start_time, DiveRecording.id)
+    )
+    if around is not None:
+        stmt = stmt.where(
+            DiveRecording.start_time >= around - CANDIDATE_WINDOW, DiveRecording.start_time <= around + CANDIDATE_WINDOW
+        )
+    if exclude_dive_ids:
+        stmt = stmt.where(DiveRecording.dive_id.not_in(set(exclude_dive_ids)))
+    return [
+        ProfileCandidate(
+            recording=RecordingCandidate(
+                id=row.id,
+                uuid=row.uuid,
+                dive_id=row.dive_id,
+                dive_uuid=row.dive_uuid,
+                dive_number=row.dive_number,
+                ordinal=row.ordinal,
+                facts=_facts(row),
+            ),
+            outline=stored_outline(row.depth_outline),
+        )
+        for row in await db.execute(stmt)
+    ]
+
+
+def stored_outline(value: object) -> DepthOutline | None:
+    """A stored `depth_outline`, or `None` where there is none or it no longer validates."""
+    if value is None:
+        return None
+    try:
+        return DepthOutline.model_validate(value)
+    except ValidationError:
+        return None
+
+
+async def load_depth_lines(db: AsyncSession, *, recording_ids: Iterable[int]) -> dict[int, ProfileSeries]:
+    """The stored depth channel of each of these recordings that has one, and nothing else of
+    its samples."""
+    wanted = set(recording_ids)
+    if not wanted:
+        return {}
+    rows = await db.execute(
+        select(DiveProfile.recording_id, DiveProfile.data["depth"].label("depth")).where(
+            DiveProfile.recording_id.in_(wanted)
+        )
+    )
+    return {
+        row.recording_id: ProfileSeries(t=list(row.depth["t"]), v=list(row.depth["v"]))
+        for row in rows
+        if row.depth and len(row.depth.get("t") or ()) >= 2
+    }
+
+
+async def devices_on_dives(db: AsyncSession, *, dive_ids: Iterable[int]) -> dict[int, list[DeviceIdentity]]:
+    """The device of every recording each of these dives holds."""
+    wanted = set(dive_ids)
+    if not wanted:
+        return {}
+    rows = await db.execute(
+        select(
+            DiveRecording.dive_id,
+            DiveRecording.device_brand,
+            DiveRecording.device_model,
+            DiveRecording.device_serial,
+            DiveRecording.device_dive_number,
+        ).where(DiveRecording.dive_id.in_(wanted))
+    )
+    devices: dict[int, list[DeviceIdentity]] = {dive_id: [] for dive_id in wanted}
+    for row in rows:
+        devices[row.dive_id].append(
+            DeviceIdentity(
+                brand=row.device_brand,
+                model=row.device_model,
+                serial=row.device_serial,
+                dive_number=row.device_dive_number,
+            )
+        )
+    return devices
 
 
 async def load_recordings_for_dive(db: AsyncSession, *, dive_id: int) -> list[RecordingCandidate]:
@@ -1098,6 +1492,7 @@ async def get_recordings_for_dives(db: AsyncSession, *, dive_ids: Sequence[int])
                     utc_offset_minutes=row.utc_offset_minutes,
                     duration=row.duration,
                     sampled_span=profiles[row.id].duration if row.id in profiles else None,
+                    clock_ahead=row.clock_ahead,
                 )
                 for row in dive_rows
             ]
@@ -1119,6 +1514,7 @@ async def get_recordings_for_dives(db: AsyncSession, *, dive_ids: Sequence[int])
                     None if row.start_time is None else combine_start_time(row.start_time, row.utc_offset_minutes)
                 ),
                 start_on_dive_axis=axis_starts[row.id],
+                clock_ahead=row.clock_ahead,
                 files=files.get(row.id, []),
                 profile=profiles.get(row.id),
                 created_at=row.created_at,

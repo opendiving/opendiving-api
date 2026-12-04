@@ -73,7 +73,7 @@ from tests.test_logbook_import_batch import _logbook as _what_is_stored
 pytestmark = pytest.mark.skipif(not db_available(), reason="No database connection available")
 
 # The digest `_shape_digest` answers at `REVIEW_SHAPE`. It moves with the number, on purpose.
-EMBEDDED_SHAPE = "609297a75f52c2d6aeea3d19c52d0bffe695a577fa2d18a08584c8145c248fff"
+EMBEDDED_SHAPE = "93440281c918f69d8375c4dcb770fa1d2dd14e59a6b8225a83addf456efb8b8b"
 
 FIXTURES = Path(__file__).parent / "fixtures" / "dive_files"
 OCEAN_FIT = (FIXTURES / "suunto-ocean-2026.fit").read_bytes()
@@ -968,7 +968,11 @@ class TestAppliedAsReviewed:
             async_db, diver, [("stored.divejson", _logbook({"started_at": first_start, "recordings": [stored]}))]
         )
         start = "2026-08-01T10:00:00+00:00"
-        partly = _logbook({"started_at": start, "recordings": [_recording("B2", start), stored]})
+        # Its own recording's line is not the stored one's, which would make it the same dive.
+        own = _recording("B2", start) | {
+            "profile": {"depth": {"times": [0, 1_200_000, 1_740_000], "values": [0, 1800, 0]}}
+        }
+        partly = _logbook({"started_at": start, "recordings": [own, stored]})
         review = await upload(async_db, diver, [("partly.divejson", partly)])
         assert "new" in {row["outcome"] for row in review["dives"]} and len(review["dives"]) == 2
         await _delete_dives(async_db, Dive.user_id == diver.id)
@@ -1293,7 +1297,7 @@ class TestTheShapeOfWhatIsStored:
         """A review is served as it was stored, so a change to a schema it embeds reaches rows no
         deploy rewrites. If this fails, bump `REVIEW_SHAPE`, make the call on the stored rows -
         migrate them or retire them - and only then write the new digest and number here."""
-        assert (REVIEW_SHAPE, _shape_digest()) == (3, EMBEDDED_SHAPE)
+        assert (REVIEW_SHAPE, _shape_digest()) == (4, EMBEDDED_SHAPE)
 
     def test_a_change_of_wording_moves_nothing(self) -> None:
         first = _without_docs({"title": "A", "description": "x", "examples": [1], "properties": {"title": {}}})

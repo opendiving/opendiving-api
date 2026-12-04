@@ -162,6 +162,13 @@ class DiveRecording(Base, PublicUUIDMixin, TimestampMixin):
     duration: Mapped[int | None] = mapped_column(Integer, default=None)
     max_depth: Mapped[float | None] = mapped_column(Float, default=None)
 
+    # How many seconds this computer's clock read ahead of its dive's time, negative where it read
+    # behind: worked out from the depth lines whenever the dive's recordings change, and never
+    # typed (`services/recording_clocks.py`). 0 on the recording the dive's time is taken from,
+    # and wherever the profiles put the clocks less than seven and a half minutes apart. Left to
+    # the server's default on an insert, as every writer leaves it.
+    clock_ahead: Mapped[int] = mapped_column(Integer, server_default="0", init=False)
+
     @declared_attr.directive
     @classmethod
     def __table_args__(cls) -> tuple:

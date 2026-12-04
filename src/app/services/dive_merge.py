@@ -32,7 +32,7 @@ step and leave half a session merged where a later step refused.
 import uuid as uuid_pkg
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Protocol
 
 from sqlalchemy import delete, func, insert, select, update
@@ -83,6 +83,7 @@ from .dive_recordings import (
     same_device,
     seconds_on_one_clock,
 )
+from .recording_clocks import profile_offsets, settle_clocks
 from .recording_shape import in_water_of
 
 
@@ -151,14 +152,20 @@ class _Placed(Protocol):
 # ---------------------------------------------------------------- pure, DB-free
 
 
-def merge_order[T: _Placed](dives: Sequence[T]) -> list[T]:
+def merge_order[T: _Placed](dives: Sequence[T], *, ahead: Mapping[int, int] | None = None) -> list[T]:
     """The dives earliest first, the order the earliest survives by and the others are absorbed in.
 
     On one clock for all of them (`seconds_on_one_clock`): by instant where every dive records a
     UTC offset, by wall clock where any does not. The row id breaks a tie, so dives whose starts
     are equal on that clock resolve to the same survivor whichever order a request named them in.
+    A dive `ahead` names is placed by its start less those seconds: one whose clock the depth lines
+    put that far from the others' (`recording_clocks.profile_offsets`), which the merge list places
+    so too.
     """
-    positions = seconds_on_one_clock([(dive.start_time, dive.utc_offset_minutes) for dive in dives])
+    shifted = ahead or {}
+    positions = seconds_on_one_clock(
+        [(dive.start_time - timedelta(seconds=shifted.get(dive.id, 0)), dive.utc_offset_minutes) for dive in dives]
+    )
     return [dive for _, _, dive in sorted(zip(positions, (dive.id for dive in dives), dives, strict=True))]
 
 
@@ -311,7 +318,7 @@ async def merge_dives(db: AsyncSession, dives: Sequence[DiveReadInternal]) -> Me
     surviving dive's own average depth would end up deeper than the maximum the merged recordings
     actually reached.
     """
-    ordered = merge_order(dives)
+    ordered = merge_order(dives, ahead=await profile_offsets(db, dives))
     survivor, absorbed = ordered[0], ordered[1:]
 
     recordings = {dive.id: await _recordings(db, dive_id=dive.id) for dive in ordered}
@@ -375,6 +382,7 @@ async def merge_dives(db: AsyncSession, dives: Sequence[DiveReadInternal]) -> Me
     await db.execute(update(DiveMergedUuid).where(DiveMergedUuid.dive_id.in_(absorbed_ids)).values(dive_id=survivor.id))
     await db.execute(insert(DiveMergedUuid).values([{"uuid": dive.uuid, "dive_id": survivor.id} for dive in absorbed]))
     await db.execute(delete(Dive).where(Dive.id.in_(absorbed_ids)))
+    await settle_clocks(db, dive_id=survivor.id)
 
     return MergedDives(
         survivor_id=survivor.id, survivor_uuid=survivor.uuid, removed_uuids=tuple(dive.uuid for dive in absorbed)

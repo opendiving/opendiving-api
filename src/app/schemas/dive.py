@@ -894,6 +894,17 @@ class RecordingRead(RecordingReadouts):
             "no start, or a start too far from that of the dive's first recording with both to share its axis.",
         ),
     ]
+    clock_ahead: Annotated[
+        int,
+        Field(
+            examples=[3600],
+            description="How many seconds this computer's clock read ahead of the dive's time, negative where it "
+            "read behind, as the dive's depth lines put it: 0 on the recording the dive's time is taken from, and "
+            "wherever they put the clocks less than 7.5 minutes apart. Worked out again whenever the dive's "
+            "recordings change. `started_at` is the clock as the computer read it; `start_on_dive_axis` already "
+            "takes this away.",
+        ),
+    ]
     files: Annotated[
         list[DiveFileInfo],
         Field(default_factory=list, description="In attach order"),
@@ -1276,6 +1287,17 @@ class DiveMergeCandidate(DiveNeighbor):
             ge=0,
             examples=[360000],
             description="Where this dive's recordings end on the same axis, in milliseconds",
+        ),
+    ]
+    clock_ahead: Annotated[
+        int,
+        Field(
+            examples=[3600],
+            description="How many seconds this dive's clock read ahead of the clock of the dive asked about, "
+            "negative where it read behind. Not 0 only on a row placed by its depth line: one of another computer "
+            "that recorded the dive asked about, its clock 7.5 minutes or more from that dive's, laid on the axis "
+            "where its line agrees and so marked likely the same dive. `start_time` is this dive's own clock; "
+            "`start_on_axis` already takes this away.",
         ),
     ]
     device: Annotated[

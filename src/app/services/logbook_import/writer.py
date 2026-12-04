@@ -132,6 +132,7 @@ from ..dive_recordings import (
 from ..dive_stats import recalculate_dive_stats
 from ..gear_service import recalculate_service_schedule, reconstruct_dive_time_snapshots
 from ..gear_stats import recalculate_gear_dive_counts
+from ..recording_clocks import settle_clocks
 from ..user_pictures import write_imported_portrait
 from .planner import (
     Action,
@@ -400,6 +401,7 @@ class _Writer:
         # writing them last keeps that true of the order as well as of the plan.
         await self._write_recording_matches()
         await self._write_dive_fills()
+        await self._settle_clocks()
         await self._recalculate()
 
     async def _write_check_in(self) -> None:
@@ -1133,6 +1135,9 @@ class _Writer:
             values.pop("avg_depth" if "avg_depth" in values else "max_depth")
         if values:
             await self._db.execute(update(Dive).where(Dive.id == dive_id).values(**values))
+        for name, sentence in fill.worked_out.items():
+            if name in values:
+                self._note(ImportNoteCode.VALUE_DERIVED, sentence, collection="dives", uuid=fill.source_uuid)
         await fill_tech_scalars(
             self._db, dive_id=dive_id, scalars={name: fill.values.get(name) for name in TECH_SCALAR_FIELDS}
         )
@@ -1178,6 +1183,15 @@ class _Writer:
             await restore_conditions(
                 self._db, dive_id, conditions, {name: getattr(stored, name) for name in FILLABLE_CONDITIONS}
             )
+
+    async def _settle_clocks(self) -> None:
+        """Every dive whose recordings this import changed - one it created, one a recording
+        landed on - works out its computers' clocks again, its time following them
+        (`settle_clocks`)."""
+        dive_ids = {self.dive_id(record.source_uuid) for record in self._plan.writable("dives")}
+        dive_ids.update(match.dive_id for match in self._plan.recording_matches)
+        for dive_id in sorted(dive_ids):
+            await settle_clocks(self._db, dive_id=dive_id)
 
     def _stale_schedule(self, schedule_id: int | None) -> None:
         """Mark one schedule as needing its due dates recomputed. Deduped, order kept."""

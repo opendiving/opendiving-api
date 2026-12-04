@@ -17,12 +17,18 @@ the diver's to edit and leave out the surface time inside a dive.
 **A freedive is never likely the same dive as another.** A freediving session's dives are minutes
 apart by nature, and suggesting a merge on every one of them would be noise; such a dive is still
 listed, and the diver can still pick it.
+
+**A dive another computer recorded is listed whatever its clock says.** Where the depth lines say a
+dive is the one asked about on another computer (`recording_clocks.placed_by_profile`), it is likely
+the same dive, a freedive too - the ruling above is about pieces minutes apart - and where its clock
+reads seven and a half minutes or more from the asked dive's it is laid on the asked dive's clock,
+which puts it over that dive.
 """
 
 import logging
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from pydantic import ValidationError
@@ -43,6 +49,7 @@ from ..schemas.dive import (
 from ..schemas.dive_profile import MILLISECONDS_PER_SECOND, DepthOutline
 from .dive_merge import merge_order
 from .dive_recordings import DEVICE_COLUMNS, seconds_on_one_clock
+from .recording_clocks import placed_by_profile
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +69,8 @@ class SpanRecording:
     # The span of its samples in seconds; `None` where it has none.
     duration: int | None
     mode: str | None
+    # How far its computer's clock read ahead of its dive's time, which its start is placed less.
+    clock_ahead: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +82,8 @@ class SpanDive:
     utc_offset_minutes: int | None
     submerged_time: int
     recordings: tuple[SpanRecording, ...]
+    # How far this dive's time reads ahead of the asked dive's, where the depth lines place it.
+    clock_ahead: int = 0
 
     @property
     def is_freedive(self) -> bool:
@@ -88,6 +99,7 @@ class CandidateRow:
     surface_time_before: int | None
     start_on_axis: int
     end_on_axis: int
+    clock_ahead: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,7 +114,7 @@ class Candidates:
 # ---------------------------------------------------------------- pure, DB-free
 
 
-def merge_candidates(dives: Sequence[SpanDive], dive_id: int) -> Candidates:
+def merge_candidates(dives: Sequence[SpanDive], dive_id: int, placed: Mapping[int, int] | None = None) -> Candidates:
     """The run of dives holding `dive_id`, and the group in it likely the same dive.
 
     `dives` are the caller's dives; one with no recording counts for nothing, so it is in no run
@@ -112,11 +124,20 @@ def merge_candidates(dives: Sequence[SpanDive], dive_id: int) -> Candidates:
     computers on one dive overlap. A run breaks at an hour or more; a group breaks inside it at more
     than twenty minutes, and on both sides of a freedive.
 
+    `placed` are the dives the depth lines say are `dive_id` on another computer, each with how far
+    its time reads ahead of that dive's: each is placed less that, and is in the group whatever its
+    surface time or mode, with `dive_id` beside it.
+
     A run longer than `MERGE_MAX_DIVES` keeps the dives nearest this one, the later at a tie, and
     the rows are measured against each other: the first row states no surface time.
     """
-    counting = [dive for dive in dives if dive.recordings]
-    ordered = merge_order(counting)
+    by_profile = placed or {}
+    counting = [
+        replace(dive, clock_ahead=by_profile[dive.id]) if dive.id in by_profile else dive
+        for dive in dives
+        if dive.recordings
+    ]
+    ordered = merge_order(counting, ahead={dive.id: dive.clock_ahead for dive in counting if dive.clock_ahead})
     index = next((position for position, dive in enumerate(ordered) if dive.id == dive_id), None)
     if index is None:
         return Candidates(rows=(), group=())
@@ -130,6 +151,9 @@ def merge_candidates(dives: Sequence[SpanDive], dive_id: int) -> Candidates:
         lambda at: before[at] > LIKELY_SAME_SECONDS or ordered[at].is_freedive or ordered[at - 1].is_freedive,
     )
     first, last = _nearest(index, run_start, run_end)
+    likely = {dive.id for dive in ordered[group_start:group_end]}
+    if by_profile:
+        likely |= {dive_id, *(dive.id for dive in ordered if dive.id in by_profile)}
 
     window = spans[first:last]
     rows_before = _surface_times(window)
@@ -137,26 +161,30 @@ def merge_candidates(dives: Sequence[SpanDive], dive_id: int) -> Candidates:
     rows = tuple(
         CandidateRow(
             dive_id=ordered[at].id,
-            likely_same_dive=group_start <= at < group_end,
+            likely_same_dive=ordered[at].id in likely,
             surface_time_before=None if at == first else rows_before[at - first],
             start_on_axis=round((spans[at][0] - origin) * MILLISECONDS_PER_SECOND),
             end_on_axis=round((spans[at][1] - origin) * MILLISECONDS_PER_SECOND),
+            clock_ahead=ordered[at].clock_ahead,
         )
         for at in range(first, last)
     )
-    return Candidates(rows=rows, group=tuple(dive.id for dive in ordered[group_start:group_end]))
+    return Candidates(rows=rows, group=tuple(dive.id for dive in ordered if dive.id in likely))
 
 
 def _spans(ordered: Sequence[SpanDive]) -> list[tuple[float, float]]:
     """Each dive's span as `(start, end)` in seconds on one clock.
 
-    A recording with no start stands at its dive's start, and one with no samples ends the dive's
-    time in the water after its start.
+    Each recording starts at its own start less its `clock_ahead` and its dive's, so a computer
+    whose clock read ahead neither stretches its dive's span nor sits apart from the dive it
+    recorded. A recording with no start stands at its dive's start, and one with no samples ends
+    the dive's time in the water after its start.
     """
     placed = [
         (
             dive_index,
-            recording.start_time if recording.start_time is not None else dive.start_time,
+            (recording.start_time if recording.start_time is not None else dive.start_time)
+            - timedelta(seconds=dive.clock_ahead + (recording.clock_ahead if recording.start_time is not None else 0)),
             recording.utc_offset_minutes if recording.start_time is not None else dive.utc_offset_minutes,
             recording.duration if recording.duration is not None else dive.submerged_time,
         )
@@ -216,10 +244,11 @@ async def find_merge_candidates(db: AsyncSession, *, user_id: int, dive_id: int)
 
     Reads every dive of the caller's that counts, since the clock the spans are placed on is
     chosen over all of them: one recording with no UTC offset puts the whole log on wall clocks.
-    Two narrow queries for that, and two more for the rows the answer holds.
+    Two narrow queries for that, the profile rule's own reads for the dives it places, and two
+    more for the rows the answer holds.
     """
     dives, kept_separate = await _span_dives(db, user_id=user_id)
-    candidates = merge_candidates(dives, dive_id)
+    candidates = merge_candidates(dives, dive_id, await placed_by_profile(db, user_id=user_id, dive_id=dive_id))
     rows = await _read_rows(db, candidates.rows)
     likely = sum(1 for row in rows if row.likely_same_dive)
     return DiveMergeCandidates(dives=rows, merge_suggested=likely >= 2 and dive_id not in kept_separate)
@@ -233,7 +262,8 @@ async def keep_separate(db: AsyncSession, *, user_id: int, dive_id: int) -> None
     a repeat call finds it already kept.
     """
     dives, _ = await _span_dives(db, user_id=user_id)
-    group = set(merge_candidates(dives, dive_id).group) | {dive_id}
+    placed = await placed_by_profile(db, user_id=user_id, dive_id=dive_id)
+    group = set(merge_candidates(dives, dive_id, placed).group) | {dive_id}
     await db.execute(
         update(Dive).where(Dive.user_id == user_id, Dive.id.in_(group)).values(kept_separate_at=datetime.now(UTC))
     )
@@ -255,6 +285,7 @@ async def _span_dives(db: AsyncSession, *, user_id: int) -> tuple[list[SpanDive]
             DiveRecording.utc_offset_minutes.label("recording_utc_offset_minutes"),
             DiveRecording.duration,
             DiveRecording.mode,
+            DiveRecording.clock_ahead,
         )
         .join(DiveRecording, DiveRecording.dive_id == Dive.id)
         .where(Dive.user_id == user_id)
@@ -270,6 +301,7 @@ async def _span_dives(db: AsyncSession, *, user_id: int) -> tuple[list[SpanDive]
                 utc_offset_minutes=row.recording_utc_offset_minutes,
                 duration=row.duration,
                 mode=row.mode,
+                clock_ahead=row.clock_ahead,
             )
         )
         if row.kept_separate_at is not None:
@@ -346,6 +378,7 @@ async def _read_rows(db: AsyncSession, rows: Sequence[CandidateRow]) -> list[Div
                 surface_time_before=row.surface_time_before,
                 start_on_axis=row.start_on_axis,
                 end_on_axis=row.end_on_axis,
+                clock_ahead=row.clock_ahead,
                 device=_device(recording),
                 depth_outline=_outline(recording),
             )

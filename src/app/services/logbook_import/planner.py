@@ -152,6 +152,7 @@ from ..person_connections import (
     connect_budget_remaining,
     disconnected_by,
 )
+from ..recording_clocks import ProfilePlacement, nearest_by_profile
 from ..recording_shape import INT32_MAX, Bound, Drop, bounded, finite, gate_figures, in_water_of, shape_recording
 from ..user_pictures import (
     MAX_PICTURE_UPLOAD_SIZE,
@@ -345,8 +346,9 @@ class PlannedRecordingMatch:
     Three kinds, and the difference is what placed it. **`fill`** passed the same-recording
     test: this is a second reading of a record that dive already holds - the same computer
     exported twice - so it fills that recording's blanks, and the dive's, and writes no new
-    row. **`attach`** passed the strict same-dive test: a *different* computer recorded the
-    same dive, so a new recording is appended to that dive. **`belong`** is one record of a
+    row. **`attach`** passed the strict same-dive test, or the profile rule, or the time rule
+    placed its dive: a *different* computer recorded the same dive, so a new recording is
+    appended to that dive. **`belong`** is one record of a
     merge's recording, or a recording whose file the account holds there: it is already that
     recording, so nothing of it fills anything, and only the files the account does not hold
     join the recording, unread.
@@ -379,6 +381,10 @@ class PlannedRecordingMatch:
     # without them once, with the whole relabelling unreachable. A `fill` and a `belong` leave
     # the dive's cylinders to the `PlannedDiveFill`.
     mixtures: list[dict[str, Any]] = field(default_factory=list)
+    # Where the profile rule placed an `attach`: how many seconds this computer's clock read ahead
+    # of the dive's time, 0 where the two are less than seven and a half minutes apart. `None`
+    # where another rule placed it.
+    clock_ahead_by_profile: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -392,6 +398,10 @@ class PlannedDiveFill:
     holds: its own start, dive time and number are never a fill's, and a list is taken whole
     or not at all. `values` and `children` are what `_plan_dive` would have written for a dive
     of its own, less its recordings, which travel as `PlannedRecordingMatch`es.
+
+    `worked_out` names the members of `values` the import worked out from the document's profile
+    rather than read from it, each with the sentence that says so: the writer notes it for each
+    one the stored dive takes, and for no other.
     """
 
     dive_id: int
@@ -403,6 +413,7 @@ class PlannedDiveFill:
     # it, or a record of it a file the account holds or a merge places - whose cylinders a pair
     # by position may then be trusted to be (`fill_dive_mixtures`).
     on_primary: bool = False
+    worked_out: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2925,13 +2936,15 @@ class _Planner:
         skip a dive it should have created.
 
         **A merge's recording first, then same-recording, then same-dive-strict, then the
-        bytes**, and the order is the whole of the rule. A reading of one record of a merged
+        profile rule, then the bytes**, and the order is the whole of the rule. A reading of one record of a merged
         dive belongs to that dive (`merge_holding`), before the same-recording gate could fill
         the merge from half of it. A file that is a second reading of a record the logbook
         already holds must fill that record rather than be appended beside it as though a
         second computer had recorded it. The loose gate is not used here at all - it is a
         form's, where a diver decides - because an import that attached on a start window
-        alone would silently fold a repetitive dive into the one before it. And a recording
+        alone would silently fold a repetitive dive into the one before it. The profile rule
+        sets the clocks aside and asks the depth lines, which is what joins two computers whose
+        clocks are an hour apart; it looks no further than the candidate window. And a recording
         none of them places, whose file the account holds on a recording of a live dive,
         belongs to that recording: which is what finds a merge made before merges were
         recorded, whatever its recording names.
@@ -2990,8 +3003,7 @@ class _Planner:
                 if noted:
                     self._note(
                         ImportNoteCode.RECORDING_ATTACHED,
-                        "A different computer recorded a dive your logbook already has, so this recording was added "
-                        f"to {named} rather than a second dive being created for it.",
+                        _attached(named, match.clock_ahead_by_profile),
                         collection="dives",
                         uuid=dive.uuid,
                     )
@@ -3092,11 +3104,37 @@ class _Planner:
                 )
                 return attach, attached
 
+            profiled = await self._by_profile(incoming, recording)
+            if profiled is not None:
+                attach = PlannedRecordingMatch(
+                    kind="attach",
+                    dive_id=profiled.candidate.dive_id,
+                    dive_uuid=profiled.candidate.dive_uuid,
+                    source_uuid=dive.uuid,
+                    recording_id=None,
+                    recording=recording,
+                    ordinal=None,
+                    replaces_profile=False,
+                    mixtures=mixtures,
+                    clock_ahead_by_profile=profiled.clock_ahead,
+                )
+                return attach, profiled.candidate
+
         held = next(
             (self._held_on[digest] for digest in self._recording_digests(index, source) if digest in self._held_on),
             None,
         )
         return (None, None) if held is None else (self._belonging(dive, recording, held), None)
+
+    async def _by_profile(self, incoming: RecordingFacts, recording: PlannedRecording) -> ProfilePlacement | None:
+        """The stored dive another computer's record of this recording's dive is, by its depth line,
+        whatever the two clocks say - within the candidate window of its start, so an import nobody
+        reviews attaches nothing across the logbook (`nearest_by_profile`)."""
+        if recording.profile is None or not await self._has_recordings():
+            return None
+        return await nearest_by_profile(
+            self._db, user_id=self._user_id, incoming=incoming, depth=recording.profile.profile.depth
+        )
 
     def _recording_digests(self, index: int, source: ImportRecording) -> list[str]:
         """The digests of a document recording's files: the imported file's, where it is this
@@ -3157,11 +3195,11 @@ class _Planner:
         # reader with no stated figure takes (`divejson.in_water`), and its span - in
         # milliseconds, where a dive's submerged time is whole seconds - stands in only where no
         # sample was in the water.
-        # Noted only once the dive is known to be written: a dive that lands on a stored dive
-        # fills it with what its document states and none of these (`worked_out`), so a note
-        # on how one was worked out would describe nothing.
+        # Noted only once the dive is known to be written. A dive that lands on a stored dive
+        # fills it, the members worked out here among what it may take (`worked_out`), and the
+        # writer says how each was worked out where the stored dive took it.
         derived: list[str] = []
-        worked_out: set[str] = set()
+        worked_out: dict[str, str] = {}
         submerged_time = bounded.get("submerged_time")
         if submerged_time is None and in_water is not None and in_water.submerged_time > 0:
             submerged_time = in_water.submerged_time
@@ -3184,7 +3222,10 @@ class _Planner:
         max_depth, avg_depth = bounded.get("max_depth"), bounded.get("avg_depth")
         if avg_depth is None and dive.avg_depth is None and in_water is not None:
             avg_depth = float(in_water.avg_depth)
-            worked_out.add("avg_depth")
+            worked_out["avg_depth"] = (
+                "This dive had no average depth, so it took the mean depth of the imported recording's profile over "
+                f"the time it spends deeper than {IN_WATER_DEPTH} m."
+            )
             derived.append(
                 "This dive records no average depth, so it was taken as the mean depth of its own profile over the "
                 f"time it spends deeper than {IN_WATER_DEPTH} m."
@@ -3214,7 +3255,10 @@ class _Planner:
         stated_temperature = dive.bottom_temperature if finite(dive.bottom_temperature) else None
         temperature = bottom_temperature(stated_temperature, None if profile is None else profile.profile)
         if stated_temperature is None:
-            worked_out.add("bottom_temperature")
+            worked_out["bottom_temperature"] = (
+                "This dive had no bottom temperature, so it took the coldest reading of the imported recording's "
+                "profile."
+            )
 
         entry = self._position(collection, dive.uuid, dive.entry_position, "entry")
         exit_ = self._position(collection, dive.uuid, dive.exit_position, "exit")
@@ -3313,8 +3357,7 @@ class _Planner:
             self._note(ImportNoteCode.VALUE_DERIVED, message, collection=collection, uuid=dive.uuid)
         if stated_temperature is None and temperature is not None:
             # The dive form's default, derived and reported as the submerged time is - here, where the
-            # dive is known to be written, since a dive that lands on a stored one fills no worked-out
-            # temperature.
+            # dive is known to be written; a stored dive that takes it is told so by the writer.
             self._note(
                 ImportNoteCode.VALUE_DERIVED,
                 "This dive records no bottom temperature, so it was taken from the coldest reading of its own profile.",
@@ -3349,7 +3392,7 @@ class _Planner:
         dive: ImportDive,
         record: PlannedRecord,
         mixtures: list[dict[str, Any]],
-        worked_out: set[str],
+        worked_out: dict[str, str],
         *,
         dive_id: int,
         dive_uuid: uuid_pkg.UUID,
@@ -3358,18 +3401,19 @@ class _Planner:
         """Land what a document dive says of itself on the stored dive it matched, which takes
         what it leaves empty.
 
-        What the document states, and not what was worked out from its profile where it states
-        nothing (`worked_out`): a derived value is written only where it is reported, and a
-        created dive is where the import says how each was worked out.
+        What the document states, and what the import worked out from its profile where it states
+        nothing (`worked_out`), which the writer reports for each such member the stored dive
+        takes, as a created dive reports it.
         """
         self._dive_fills.append(
             PlannedDiveFill(
                 dive_id=dive_id,
                 dive_uuid=dive_uuid,
                 source_uuid=dive.uuid,
-                values={member: value for member, value in record.values.items() if member not in worked_out},
+                values=dict(record.values),
                 children=self._dive_children(dive, mixtures),
                 on_primary=on_primary,
+                worked_out=dict(worked_out),
             )
         )
 
@@ -3461,7 +3505,7 @@ class _Planner:
         record: PlannedRecord,
         recordings: list[PlannedRecording],
         mixtures: list[dict[str, Any]],
-        worked_out: set[str],
+        worked_out: dict[str, str],
         overlapped: Any,
     ) -> None:
         """A document dive that is a stored dive by its time: its recordings, and the imported
@@ -4029,6 +4073,42 @@ def _person_account(person: ImportPerson) -> uuid_pkg.UUID | None:
         return uuid_pkg.UUID(entry)
     except ValueError:
         return None
+
+
+def _attached(named: str, clock_ahead: int | None) -> str:
+    """The note on a recording added to a dive the logbook has: what placed it, and, where its
+    depth line did and its clock was seven and a half minutes or more off, how far."""
+    if clock_ahead is None:
+        return (
+            "A different computer recorded a dive your logbook already has, so this recording was added "
+            f"to {named} rather than a second dive being created for it."
+        )
+    sentence = (
+        f"A different computer recorded a dive your logbook already has - its depth profile is the one {named} "
+        f"holds - so this recording was added to {named} rather than a second dive being created for it."
+    )
+    if clock_ahead == 0:
+        return sentence
+    way = "ahead of" if clock_ahead > 0 else "behind"
+    return f"{sentence} This computer's clock read {spoken_duration(abs(clock_ahead))} {way} that dive's time."
+
+
+def spoken_duration(seconds: int) -> str:
+    """A length of time in whole days, hours and minutes, as a sentence says it: "3 days, 2 hours
+    and 7 minutes", "an hour"."""
+    minutes = round(seconds / 60)
+    days, rest = divmod(minutes, 24 * 60)
+    hours, minutes = divmod(rest, 60)
+    parts = [
+        f"{count} {unit}{'' if count == 1 else 's'}"
+        for count, unit in ((days, "day"), (hours, "hour"), (minutes, "minute"))
+        if count
+    ]
+    if parts == ["1 hour"]:
+        return "an hour"
+    if len(parts) < 2:
+        return parts[0] if parts else "less than a minute"
+    return f"{', '.join(parts[:-1])} and {parts[-1]}"
 
 
 def _share_their_time(delta: float, length: int, other_length: int) -> bool:

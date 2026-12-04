@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Reques
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from fastcrud import PaginatedListResponse, compute_offset, paginated_response
-from sqlalchemy import ColumnElement, delete
+from sqlalchemy import ColumnElement, delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -163,6 +163,7 @@ from ...services.dive_recordings import (
 from ...services.dive_stats import recalculate_dive_stats
 from ...services.gear_stats import recalculate_gear_dive_counts
 from ...services.person_connections import resolve_people_references
+from ...services.recording_clocks import settle_clocks
 from ...services.recording_shape import gate_figures
 from ..idempotency import IdempotentCreate
 
@@ -344,6 +345,20 @@ async def _after_dive_write(db: AsyncSession, user_id: int) -> None:
     await invalidate_dive_site_caches(user_id)
     await invalidate_contact_caches(user_id)
     await invalidate_course_caches(user_id)
+
+
+async def _after_recordings_write(db: AsyncSession, user_id: int, dive: DiveReadInternal) -> None:
+    """Bring what embeds a dive up to date after a committed change to its recordings.
+
+    Its reads embed every recording, so they go. Where the change moved the dive's time - a
+    computer that knows its time zone now gives it (`settle_clocks`) - everything a diver's own
+    change of the time brings follows too.
+    """
+    now = (await db.execute(select(Dive.start_time, Dive.utc_offset_minutes).where(Dive.id == dive.id))).one_or_none()
+    if now is not None and (now.start_time, now.utc_offset_minutes) != (dive.start_time, dive.utc_offset_minutes):
+        await _after_dive_write(db, user_id)
+    else:
+        await invalidate_dive_caches(user_id)
 
 
 async def _resolve_vessels(
@@ -1672,7 +1687,7 @@ async def write_dive_recording(
     await recalculate_gear_dive_counts(db=db, user_id=current_user["id"])
     # Dive reads embed every recording, its files' metadata *and* the summary of the profile
     # extracted from them, so they're now stale.
-    await invalidate_dive_caches(current_user["id"])
+    await _after_recordings_write(db, current_user["id"], db_dive)
     await invalidate_gear_caches(current_user["id"])
 
     # Read back after the write rather than returned from it: the response is the *recording*
@@ -1853,7 +1868,7 @@ async def erase_dive_file(
     except DiveFileNotFoundError as exc:
         raise NotFoundException(str(exc)) from exc
 
-    await invalidate_dive_caches(current_user["id"])
+    await _after_recordings_write(db, current_user["id"], db_dive)
     return {"message": "Dive file deleted"}
 
 
@@ -1889,10 +1904,11 @@ async def erase_dive_recording(
     held_files = await recording_holds_files(db=db, recording_id=recording_id)
 
     await delete_recording(db=db, recording_id=recording_id, dive_id=db_dive.id, commit=False)
+    await settle_clocks(db, dive_id=db_dive.id)
     await derive_dive_fixes(db=db, dive_id=db_dive.id, clear=held_files)
     await db.commit()
 
-    await invalidate_dive_caches(current_user["id"])
+    await _after_recordings_write(db, current_user["id"], db_dive)
     return {"message": "Dive recording deleted"}
 
 
@@ -1924,9 +1940,10 @@ async def patch_dive_recording(
         await make_primary(db=db, recording_id=recording_id, dive_id=db_dive.id)
     except RecordingNotFoundError as exc:
         raise NotFoundException(str(exc)) from exc
+    await settle_clocks(db, dive_id=db_dive.id)
 
     await db.commit()
-    await invalidate_dive_caches(current_user["id"])
+    await _after_recordings_write(db, current_user["id"], db_dive)
 
     recordings = (await get_recordings_for_dives(db=db, dive_ids=[db_dive.id])).get(db_dive.id, [])
     return next(recording for recording in recordings if recording.uuid == rid)

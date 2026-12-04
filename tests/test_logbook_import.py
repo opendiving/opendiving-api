@@ -5700,6 +5700,7 @@ class TestTheIntegerColumnCensus:
         ("dive_recording", "deco_conservatism"): "bounded in `DECO_MODEL_BOUNDS`, to the column's own width",
         ("dive_recording", "utc_offset_minutes"): "derived from a parsed UTC offset, which Python bounds at a day",
         ("dive_recording", "duration"): "the samples' own span, capped by `_plan_profile`",
+        ("dive_recording", "clock_ahead"): "derived by `settle_clocks`, `corrected` keeping it within the column",
         ("dive_file", "byte_size"): "the restored bytes' own length, capped by `MAX_DIVE_FILE_SIZE`",
         ("dive_file", "stored_byte_size"): "what `blob_store.put` wrote for them, within zstd's bound over that cap",
         ("dive_file", "descriptor_model"): "bounded by `libdivecomputer.descriptor_from`",
@@ -5926,11 +5927,11 @@ class TestTheImportGates:
         assert recording.cns_end == 9.0
 
     @pytest.mark.asyncio
-    async def test_a_dive_every_recording_of_which_fills_notes_no_worked_out_value(
+    async def test_a_dive_every_recording_of_which_fills_takes_a_worked_out_value_and_says_so(
         self, db: Session, async_db: AsyncSession
     ) -> None:
-        """The average depth worked out from the profile is a value the dive row would hold, and
-        a dive no row is written for holds none - so it is noted only where the dive is written."""
+        """The average depth worked out from the profile is one the stored dive has none of, so it
+        takes it, and the note says how it was worked out, as a dive the import creates says it."""
         recording = {
             "device": {"brand": "Shearwater Research, Inc", "model": "Perdix 3", "serial": "D9772626"},
             "started_at": "2026-09-08T15:17:38+03:00",
@@ -5942,8 +5943,10 @@ class TestTheImportGates:
         created = await _apply(async_db, create_user(db).id, self._document(recording))
 
         assert ImportNoteCode.RECORDING_FILLED in _codes(matched)
-        assert ImportNoteCode.VALUE_DERIVED not in _codes(matched)
+        assert ImportNoteCode.VALUE_DERIVED in _codes(matched)
         assert ImportNoteCode.VALUE_DERIVED in _codes(created)
+        [dive] = (await async_db.execute(select(Dive).where(Dive.user_id == user.id))).scalars()
+        assert dive.avg_depth is not None
 
     @pytest.mark.asyncio
     async def test_a_dive_numbered_zero_is_named_by_no_number(self, db: Session, async_db: AsyncSession) -> None:
