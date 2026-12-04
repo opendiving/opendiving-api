@@ -1,6 +1,6 @@
 """A file of a merged dive belongs to it, against real Postgres.
 
-A merge is not a deletion: the dive it soft-deletes names the dive it joined, and to an import a
+A merge is not a deletion: the uuid of the dive it deletes names the dive it joined, and to an import a
 record of either half - by its uuid, by its recording or by its bytes - is the merged dive. A
 merged dive deleted afterwards is a deleted dive like any other, and so is a duplicate the diver
 deleted by hand.

@@ -696,8 +696,8 @@ class TestWhatTheMergeRefuses:
         assert row.avg_depth is not None and row.avg_depth <= row.max_depth == 19.04
 
     def test_merging_a_dive_with_itself_is_refused_by_the_schema(self) -> None:
-        """Before the route is entered at all: one uuid twice would soft-delete the dive it
-        had just merged into."""
+        """Before the route is entered at all: one uuid twice would delete the dive it had
+        just merged into."""
         one = uuid_pkg.uuid4()
 
         with pytest.raises(ValueError, match="cannot be merged with itself"):
@@ -952,7 +952,7 @@ class TestWhatElseMoves:
         self, volume: Any, merging: None, async_db: AsyncSession, db: Session, diver: User
     ) -> None:
         """A vessel picked on the absorbed half reaches the survivor's paired tank, which has
-        none - otherwise the absorbed half's soft-delete would take the dive off its count."""
+        none - otherwise the absorbed half's delete would take the dive off its count."""
         first, second = await _two_halves(async_db, db, diver)
         vessel = self._vessel(db, diver)
         db.add_all(
