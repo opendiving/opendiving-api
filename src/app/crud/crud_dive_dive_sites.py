@@ -128,7 +128,7 @@ async def replace_dive_sites_for_dive(
 async def replace_dive_site_on_dives(
     db: AsyncSession, *, user_id: int, from_dive_site_id: int, to_dive_site_id: int
 ) -> int:
-    """Swap one dive site for another across every live dive of a diver's that was logged
+    """Swap one dive site for another across every dive of a diver's that was logged
     at it, and return how many dives changed. Does not commit - the caller's delete does,
     so the two land together.
 
@@ -156,18 +156,10 @@ async def replace_dive_site_on_dives(
       anything but a sort key today, so this buys consistency rather than a fixed bug - but
       an invariant that holds except down one path is not one.
 
-    Soft-deleted dives are left alone, for the reasons in `reassign_dives_to_trip`, and the
-    count covers every dive that referenced the doomed site - including one that only *lost*
-    it because it already held the replacement.
-
-    That skip has a cost now that the caller's delete is a real one: a soft-deleted dive's
-    join rows are not moved here, and the `ON DELETE CASCADE` then removes them, so the
-    promise above ("either the whole log moved and this site is gone, or nothing happened")
-    holds for the log a diver can see and not for the rows underneath it. No surface renders
-    a soft-deleted dive, so there is no visible consequence - but it is a real, permanent
-    loss, recorded rather than fixed, and it disappears if dives ever go hard-delete too.
+    The count covers every dive that referenced the doomed site - including one that only
+    *lost* it because it already held the replacement.
     """
-    live_dive_ids = select(Dive.id).where(Dive.user_id == user_id, Dive.is_deleted.is_(False))
+    live_dive_ids = select(Dive.id).where(Dive.user_id == user_id)
 
     # The two rows of a dive that holds both sites, resolved to whichever one loses. Ties
     # on `position` (nothing forbids them) fall to the replacement's row, so the doomed row

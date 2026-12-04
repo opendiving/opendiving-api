@@ -411,13 +411,6 @@ class GearServiceRecordUpdateInternal(GearServiceRecordUpdate):
     updated_at: datetime
 
 
-class GearServiceRecordDelete(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    is_deleted: bool
-    deleted_at: datetime
-
-
 # -------------------- dashboard --------------------
 class GearServiceDueItem(BaseModel):
     """One row of `GET /gear-service-due`: a schedule plus just enough of its gear item

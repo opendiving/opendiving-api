@@ -44,7 +44,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import pytest_asyncio
 from pydantic import BaseModel, ValidationError
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1069,12 +1069,13 @@ class TestTheFigures:
 
     @pytest.mark.asyncio
     async def test_a_deleted_dive_counts_for_nothing(self, db: Session, async_db: AsyncSession, diver: User) -> None:
-        """Its join rows outlive it - the soft delete issues no `DELETE` for them to cascade -
-        and so does its depth, the deepest on the trip."""
+        """Its join rows go with it, and so does its depth, the deepest on the trip."""
         trip = create_trip(db, diver)
         _link(db, create_dive(db, diver, trip=trip, max_depth=25.0), sites=[create_dive_site(db, diver)])
-        erased = create_dive(db, diver, trip=trip, is_deleted=True, max_depth=40.0)
+        erased = create_dive(db, diver, trip=trip, max_depth=40.0)
         _link(db, erased, sites=[create_dive_site(db, diver)], species=[create_species(db)])
+        db.execute(delete(Dive).where(Dive.id == erased.id))
+        db.commit()
 
         assert await self._figures(async_db, diver, trip) == [TripFigures(1, 1, 0, 25.0)]
 

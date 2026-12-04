@@ -13,7 +13,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -21,6 +21,7 @@ from src.app.api.v1 import dives as dives_module
 from src.app.api.v1.dives import _cached_read_dive
 from src.app.models.dive import Dive
 from src.app.models.dive_file import DiveFile
+from src.app.models.dive_merged_uuid import DiveMergedUuid
 from src.app.models.dive_recording import DiveRecording
 from src.app.models.user import User
 from src.app.schemas.dive_computer import ListedDive
@@ -99,6 +100,9 @@ def _reading(start: str, device: dict[str, Any] | None = None) -> dict[str, Any]
 
 async def _merged(async_db: AsyncSession, db: Session, diver: User) -> tuple[Dive, Dive]:
     first, second = await _two_halves(async_db, db, diver)
+    # Loaded now, while both rows exist: the merge deletes the second.
+    db.refresh(first)
+    db.refresh(second)
     result = await _merge(async_db, diver, first, second)
     assert len(result.dive.recordings) == 1
     return first, second
@@ -110,21 +114,18 @@ async def _files_of(db: AsyncSession, diver: User) -> int:
 
 class TestAMergeIsRecorded:
     @pytest.mark.asyncio
-    async def test_the_merged_away_dive_names_the_dive_it_joined_and_keeps_its_uuid(
+    async def test_the_merged_away_dive_is_gone_and_its_uuid_names_the_dive_it_joined(
         self, volume: Any, merging: None, async_db: AsyncSession, db: Session
     ) -> None:
         diver = create_user(db)
         first, second = await _merged(async_db, db, diver)
 
-        row = (
-            await async_db.execute(
-                select(Dive.uuid, Dive.is_deleted, Dive.merged_into_id)
-                .where(Dive.id == second.id)
-                .execution_options(populate_existing=True)
-            )
-        ).one()
+        gone = (await async_db.execute(select(Dive.id).where(Dive.id == second.id))).one_or_none()
+        merged = (
+            await async_db.execute(select(DiveMergedUuid.dive_id).where(DiveMergedUuid.uuid == second.uuid))
+        ).scalar_one()
 
-        assert (row.uuid, row.is_deleted, row.merged_into_id) == (second.uuid, True, first.id)
+        assert (gone, merged) == (None, first.id)
 
 
 class TestAFoldsRecords:
@@ -254,12 +255,12 @@ class TestAFoldsRecords:
     async def test_a_fold_made_before_merges_were_recorded_is_found_by_its_files(
         self, volume: Any, merging: None, async_db: AsyncSession, db: Session
     ) -> None:
-        """The merged-away row unmarked, as one merged before the revision is, and the merged
-        recording naming no device: neither the uuid nor the recording finds the merge, and the
-        bytes of each record's own file do."""
+        """The merged-away uuid not recorded, as a merge made before merges were recorded leaves
+        it, and the merged recording naming no device: neither the uuid nor the recording finds the
+        merge, and the bytes of each record's own file do."""
         diver = create_user(db)
         first, second = await _merged(async_db, db, diver)
-        await async_db.execute(update(Dive).where(Dive.id == second.id).values(merged_into_id=None))
+        await async_db.execute(delete(DiveMergedUuid).where(DiveMergedUuid.uuid == second.uuid))
         await async_db.execute(
             update(DiveRecording)
             .where(DiveRecording.dive_id == first.id)

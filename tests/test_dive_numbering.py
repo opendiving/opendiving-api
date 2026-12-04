@@ -9,10 +9,10 @@ Automatically skipped when no database is reachable (e.g. running `pytest` outsi
 project's docker compose setup).
 """
 
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import timedelta, timezone
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -27,12 +27,15 @@ from tests.helpers.generators import create_dive_log, log_day
 pytestmark = pytest.mark.skipif(not db_available(), reason="No database connection available")
 
 
+def _delete(db: Session, dives: list[Dive]) -> None:
+    db.execute(delete(Dive).where(Dive.id.in_([dive.id for dive in dives])))
+    db.commit()
+
+
 async def _numbers_by_day(async_db: AsyncSession, user: User) -> list[int]:
     """The log's numbers in chronological order - what a renumber is judged on."""
     result = await async_db.execute(
-        select(Dive.dive_number)
-        .where(Dive.user_id == user.id, Dive.is_deleted.is_(False))
-        .order_by(Dive.start_time, Dive.id)
+        select(Dive.dive_number).where(Dive.user_id == user.id).order_by(Dive.start_time, Dive.id)
     )
     return list(result.scalars())
 
@@ -125,7 +128,7 @@ class TestSuggestDiveNumber:
     @pytest.mark.asyncio
     async def test_ignores_deleted_dives(self, db: Session, async_db: AsyncSession, diver: User) -> None:
         create_dive_log(db, diver, (1, 0), (2, 1))
-        create_dive_log(db, diver, (3, 2), is_deleted=True, deleted_at=datetime.now(UTC))
+        _delete(db, create_dive_log(db, diver, (3, 2)))
 
         suggestion = await suggest_dive_number(async_db, user_id=diver.id, start_time=log_day(3))
 
@@ -228,7 +231,7 @@ class TestSummarizeNumbering:
         self, db: Session, async_db: AsyncSession, diver: User, other_diver: User
     ) -> None:
         create_dive_log(db, diver, (1, 0), (2, 1))
-        create_dive_log(db, diver, (99, 2), is_deleted=True, deleted_at=datetime.now(UTC))
+        _delete(db, create_dive_log(db, diver, (99, 2)))
         create_dive_log(db, other_diver, (500, 0))
 
         summary = await summarize_numbering(async_db, user_id=diver.id)
@@ -334,17 +337,15 @@ class TestRenumberDives:
         assert await _numbers_by_day(async_db, diver) == [1, 2, 3, 4]
 
     @pytest.mark.asyncio
-    async def test_leaves_deleted_dives_and_other_divers_alone(
+    async def test_leaves_other_divers_alone(
         self, db: Session, async_db: AsyncSession, diver: User, other_diver: User
     ) -> None:
         create_dive_log(db, diver, (7, 0), (8, 1))
-        deleted = create_dive_log(db, diver, (99, 2), is_deleted=True, deleted_at=datetime.now(UTC))[0]
         theirs = create_dive_log(db, other_diver, (500, 0))[0]
 
         await renumber_dives(async_db, user_id=diver.id)
 
         assert await _numbers_by_day(async_db, diver) == [1, 2]
-        assert await async_db.scalar(select(Dive.dive_number).where(Dive.id == deleted.id)) == 99
         assert await async_db.scalar(select(Dive.dive_number).where(Dive.id == theirs.id)) == 500
 
     @pytest.mark.asyncio

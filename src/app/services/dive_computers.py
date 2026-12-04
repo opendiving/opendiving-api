@@ -91,7 +91,6 @@ async def _recorded(db: AsyncSession, *, user_id: int) -> dict[str, _Recorded]:
         .where(
             DiveRecording.user_id == user_id,
             DiveRecording.device_serial.is_not(None),
-            Dive.is_deleted.is_(False),
         )
         .ext(distinct_on(DiveRecording.device_serial))
         .order_by(DiveRecording.device_serial, DiveRecording.created_at.desc(), DiveRecording.id.desc())
@@ -252,7 +251,6 @@ async def _recordings_of(db: AsyncSession, *, user_id: int, serial: str) -> list
         .where(
             DiveRecording.user_id == user_id,
             DiveRecording.device_serial.in_(spellings),
-            Dive.is_deleted.is_(False),
         )
         .order_by(DiveRecording.start_time.nulls_last(), DiveRecording.id)
     )
@@ -277,7 +275,7 @@ async def known_dives(db: AsyncSession, *, user_id: int, serial: str, dives: Seq
     """The listed dives the caller's logbook holds, in the order listed and each uuid once,
     and whether each holder keeps the computer's original of it.
 
-    A dive is held by a live dive its uuid resolves to - the dive of that uuid, or the one it
+    A dive is held by a dive its uuid resolves to - the dive of that uuid, or the one it
     was merged into, as an import resolves it - or by a recording of the serial whose start
     `holds_listed_start` accepts, the predicate an import asks of a merge's recording. Three
     queries for one listed dive or for 2,000: each listed start is compared only with the
@@ -294,7 +292,6 @@ async def known_dives(db: AsyncSession, *, user_id: int, serial: str, dives: Seq
     by_uuid = {
         uuid: target.uuid
         for uuid, target in (await resolve_merges(db, user_id=user_id, uuids={dive.uuid for dive in dives})).items()
-        if not target.is_deleted
     }
     recorded = await _recordings_of(db, user_id=user_id, serial=serial)
     by_dive: dict[uuid_pkg.UUID, list[_Stored]] = {}

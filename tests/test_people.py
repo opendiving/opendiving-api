@@ -17,7 +17,7 @@ import divejson.converter
 import pytest
 from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
@@ -43,6 +43,7 @@ from src.app.models.account_disconnect import AccountDisconnect
 from src.app.models.certification import Certification
 from src.app.models.connect_link import ConnectLink
 from src.app.models.course_person import CoursePerson
+from src.app.models.dive import Dive
 from src.app.models.dive_person import DivePerson
 from src.app.models.person import Person
 from src.app.models.user import User
@@ -327,16 +328,20 @@ class TestTheDatabase:
         ]
 
     @pytest.mark.asyncio
-    async def test_the_dive_count_is_live_dives_only(self, db: Session, async_db: AsyncSession, diver: User) -> None:
+    async def test_the_dive_count_is_the_dives_naming_them(
+        self, db: Session, async_db: AsyncSession, diver: User
+    ) -> None:
         """What `GET /dives?person_uuid=` matches, so the list and the person's page agree. A
-        soft-deleted dive keeps its join row and is not counted; a trip or a course naming
-        the person is not a dive at all."""
+        deleted dive takes its join row with it; a trip or a course naming the person is not a
+        dive at all."""
         person = create_person(db, diver)
-        live, hidden = create_dive(db, diver), create_dive(db, diver, is_deleted=True)
+        live, deleted = create_dive(db, diver), create_dive(db, diver)
         trip, course = create_trip(db, diver), create_course(db, diver)
         person_id, user_id = person.id, diver.id
         await replace_people_for_dive(async_db, live.id, [(person_id, "buddy")])
-        await replace_people_for_dive(async_db, hidden.id, [(person_id, "buddy")])
+        await replace_people_for_dive(async_db, deleted.id, [(person_id, "buddy")])
+        await async_db.execute(delete(Dive).where(Dive.id == deleted.id))
+        await async_db.commit()
         await replace_people_for_trip(async_db, trip.id, [(person_id, "companion")])
         await replace_people_for_course(async_db, course.id, [(person_id, "instructor")])
 
@@ -411,9 +416,11 @@ class TestTheDatabase:
     @pytest.mark.asyncio
     async def test_the_dive_list_filters_on_a_person(self, db: Session, async_db: AsyncSession, diver: User) -> None:
         person = create_person(db, diver)
-        named, other, hidden = create_dive(db, diver), create_dive(db, diver), create_dive(db, diver, is_deleted=True)
+        named, other, deleted = create_dive(db, diver), create_dive(db, diver), create_dive(db, diver)
         await replace_people_for_dive(async_db, named.id, [(person.id, None)])
-        await replace_people_for_dive(async_db, hidden.id, [(person.id, None)])
+        await replace_people_for_dive(async_db, deleted.id, [(person.id, None)])
+        await async_db.execute(delete(Dive).where(Dive.id == deleted.id))
+        await async_db.commit()
         named_uuid, other_uuid, person_id, user_id, user_uuid = named.uuid, other.uuid, person.id, diver.id, diver.uuid
 
         page = await dives_module._cached_read_dives.__wrapped__(  # type: ignore[attr-defined]

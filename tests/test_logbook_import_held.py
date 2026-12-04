@@ -435,8 +435,7 @@ class TestTheLog:
         review = await upload(async_db, diver, [("dive.json", OCEAN_JSON)])
         [pending] = (await _notes(async_db, diver, review["uuid"]))["dives"]
         assert (pending["outcome"], pending["reason"]) == ("modified", None)
-        await async_db.execute(update(Dive).where(Dive.user_id == diver.id).values(is_deleted=True))
-        await async_db.commit()
+        await _delete_dives(async_db, Dive.user_id == diver.id)
 
         await apply(async_db, diver, review["uuid"])
         log = await _notes(async_db, diver, review["uuid"])
@@ -965,16 +964,13 @@ class TestAppliedAsReviewed:
         partly = _logbook({"started_at": start, "recordings": [_recording("B2", start), stored]})
         review = await upload(async_db, diver, [("partly.divejson", partly)])
         assert "new" in {row["outcome"] for row in review["dives"]} and len(review["dives"]) == 2
-        await async_db.execute(update(Dive).where(Dive.user_id == diver.id).values(is_deleted=True))
-        await async_db.commit()
+        await _delete_dives(async_db, Dive.user_id == diver.id)
 
         applied = await apply(async_db, diver, review["uuid"])
 
         assert [(row["outcome"], row["reason"]) for row in applied["dives"]] == [("new", None)]
         assert (await _rows(async_db, diver))[-1].counts == {"new": 1}
-        [live] = (
-            await async_db.execute(select(Dive.id).where(Dive.user_id == diver.id, Dive.is_deleted.is_(False)))
-        ).scalars()
+        [live] = (await async_db.execute(select(Dive.id).where(Dive.user_id == diver.id))).scalars()
         recordings = select(func.count()).select_from(DiveRecording).where(DiveRecording.dive_id == live)
         assert await async_db.scalar(recordings) == 2
         [log] = (await _notes(async_db, diver, review["uuid"]))["dives"]
@@ -984,23 +980,20 @@ class TestAppliedAsReviewed:
 
     @pytest.mark.asyncio
     async def test_a_gone_dive_two_files_reached_is_one_new_row(self, async_db: AsyncSession, db: Session) -> None:
-        """The dive was flagged deleted with its file left on it, as the admin panel leaves one:
-        the file is the new dive's, and the second file joins it."""
+        """The dive was deleted, its file with it: the held copy of that file is stored on the
+        new dive, and the second file joins it."""
         diver = create_user(db)
         await upload_and_apply(async_db, diver, [("dive.fit", OCEAN_FIT)])
         review = await upload(async_db, diver, [("dive.fit", OCEAN_FIT), ("dive.json", OCEAN_JSON)])
         assert [row["outcome"] for row in review["dives"]] == ["modified"]
-        await async_db.execute(update(Dive).where(Dive.user_id == diver.id).values(is_deleted=True))
-        await async_db.commit()
+        await _delete_dives(async_db, Dive.user_id == diver.id)
 
         applied = await apply(async_db, diver, review["uuid"])
 
         assert [row["outcome"] for row in applied["dives"]] == ["new"]
         assert (await _rows(async_db, diver))[-1].counts == {"new": 1}
         assert len((await _notes(async_db, diver, review["uuid"]))["dives"]) == 1
-        [live] = (
-            await async_db.execute(select(Dive.id).where(Dive.user_id == diver.id, Dive.is_deleted.is_(False)))
-        ).scalars()
+        [live] = (await async_db.execute(select(Dive.id).where(Dive.user_id == diver.id))).scalars()
         held = select(func.count()).select_from(DiveFile).where(DiveFile.user_id == diver.id)
         assert await async_db.scalar(held) == 2
         assert await async_db.scalar(held.where(DiveFile.dive_id == live)) == 2
@@ -1041,17 +1034,15 @@ class TestAppliedAsReviewed:
         [reviewed] = review["dives"]
         gone = await async_db.scalar(select(Dive.id).where(Dive.user_id == diver.id))
         assert gone is not None
-        await dive_files_module.delete_files_for_dive(db=async_db, dive_id=gone, commit=False)
-        await crud_dives.delete(db=async_db, uuid=uuid_pkg.UUID(reviewed["uuid"]))
+        await dive_files_module.delete_dive(async_db, dive_id=gone)
+        await async_db.commit()
 
         applied = await apply(async_db, diver, review["uuid"])
 
         [row] = applied["dives"]
         assert (row["outcome"], row["reason"], row["changes"]) == ("new", None, [])
         assert row["uuid"] != reviewed["uuid"]
-        [live] = (
-            await async_db.execute(select(Dive.uuid).where(Dive.user_id == diver.id, Dive.is_deleted.is_(False)))
-        ).scalars()
+        [live] = (await async_db.execute(select(Dive.uuid).where(Dive.user_id == diver.id))).scalars()
         assert row["uuid"] == str(live) == row["dive"]["uuid"]
         kept = await async_db.scalar(select(func.count()).select_from(DiveFile).where(DiveFile.user_id == diver.id))
         assert kept == 1, "the file is the new dive's"
@@ -1105,7 +1096,7 @@ class TestAppliedAsReviewed:
         assert (await _rows(async_db, diver))[-1].counts == {row["outcome"]: 1}
         [log] = (await _notes(async_db, diver, review["uuid"]))["dives"]
         assert [note["code"] for note in log["notes"]].count(ImportNoteCode.REVIEW_UNSHOWN.value) == 1
-        live = select(func.count()).select_from(Dive).where(Dive.user_id == diver.id, Dive.is_deleted.is_(False))
+        live = select(func.count()).select_from(Dive).where(Dive.user_id == diver.id)
         assert await async_db.scalar(live) == 1
         json_digest = hashlib.sha256(OCEAN_JSON).hexdigest()
         on = await async_db.scalar(
@@ -1151,8 +1142,7 @@ class TestAppliedAsReviewed:
         await upload_and_apply(async_db, diver, [("dive.fit", OCEAN_FIT)])
         review = await upload(async_db, diver, [("dive.json", OCEAN_JSON), ("other.divejson", _logbook({}))])
         reviewed = next(row["uuid"] for row in review["dives"] if row["outcome"] == "modified")
-        await async_db.execute(update(Dive).where(Dive.user_id == diver.id).values(is_deleted=True))
-        await async_db.commit()
+        await _delete_dives(async_db, Dive.user_id == diver.id)
         [held] = [file for file in await _files(async_db, diver) if file.filename == "dive.json"]
         await blob_store.put(held.storage_key, UNREADABLE)
 
@@ -1224,12 +1214,9 @@ class TestAppliedAsReviewed:
             files.append((name, data))
         review = await upload(async_db, diver, files)
         assert any(member["refusal"] for member in review["members"])
-        await async_db.execute(
-            update(Dive)
-            .where(Dive.user_id == diver.id, Dive.uuid == uuid_pkg.UUID(json.loads(doomed)["dives"][0]["uuid"]))
-            .values(is_deleted=True)
+        await _delete_dives(
+            async_db, Dive.user_id == diver.id, Dive.uuid == uuid_pkg.UUID(json.loads(doomed)["dives"][0]["uuid"])
         )
-        await async_db.commit()
 
         applied = await apply(async_db, diver, review["uuid"])
 
@@ -1237,7 +1224,7 @@ class TestAppliedAsReviewed:
         assert [row["uuid"] for row in applied["dives"]] == [row["uuid"] for row in review["dives"]]
         doomed_row = by_uuid[json.loads(doomed)["dives"][0]["uuid"]]
         assert doomed_row["outcome"] == "new", "a dive deleted since is a new dive under its uuid"
-        written = await async_db.scalars(select(Dive.uuid).where(Dive.user_id == diver.id, Dive.is_deleted.is_(False)))
+        written = await async_db.scalars(select(Dive.uuid).where(Dive.user_id == diver.id))
         assert {str(uuid) for uuid in written.all()} == {
             row["uuid"] for row in applied["dives"] if row["outcome"] == "new"
         }
@@ -1345,13 +1332,15 @@ def _bar_minted(node: Any) -> Any:
     return node
 
 
+async def _delete_dives(db: AsyncSession, *where: Any) -> None:
+    """What `DELETE /dive/{uuid}` does to each matching dive, its Redis aside. Commits."""
+    for dive_id in (await db.scalars(select(Dive.id).where(*where))).all():
+        await dive_files_module.delete_dive(db, dive_id=dive_id)
+    await db.commit()
+
+
 async def _dive_count(db: AsyncSession, user: User) -> int:
-    return int(
-        await db.scalar(
-            select(func.count()).select_from(Dive).where(Dive.user_id == user.id, Dive.is_deleted.is_(False))
-        )
-        or 0
-    )
+    return int(await db.scalar(select(func.count()).select_from(Dive).where(Dive.user_id == user.id)) or 0)
 
 
 async def _holds(db: AsyncSession, user: User) -> int:

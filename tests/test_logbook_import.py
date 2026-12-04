@@ -7,7 +7,7 @@ drift from either half. A fixture would also have to be re-written every time th
 gains a member, which is precisely when a round trip is worth having.
 
 Postgres-backed rather than mocked, and the reasons are the same three the feature's own
-invariants turn on. The uuid rules read `is_deleted` and `user_id` off real rows across
+invariants turn on. The uuid rules read `user_id` off real rows across
 three accounts. The uniqueness resolutions are decided by real indexes -
 `ux_dive_site_user_id_name_location_lower` is a functional index on `lower()` and
 `coalesce()`, which no mock can be wrong about. And "all or nothing in rows" is a claim
@@ -47,10 +47,7 @@ from src.app.api.v1 import dives as dives_module
 from src.app.core.exceptions.http_exceptions import UnprocessableEntityException
 from src.app.core.schemas import NOTES_MAX_LENGTH
 from src.app.core.security import create_dive_file_token
-from src.app.crud.crud_certifications import crud_certifications
 from src.app.crud.crud_checkin_details import read_checkin_details
-from src.app.crud.crud_dives import crud_dives
-from src.app.crud.crud_gear_service_records import crud_gear_service_records
 from src.app.models.account_disconnect import AccountDisconnect
 from src.app.models.certification import Certification
 from src.app.models.certification_file import CertificationFile
@@ -569,8 +566,8 @@ class TestIdempotence:
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
-# Each soft-deleting collection an import writes, by the model its records become.
-_SOFT_DELETED: dict[str, Any] = {
+# The collections this change made hard-deleting, by the model their records become.
+_DELETED: dict[str, Any] = {
     "dives": Dive,
     "certifications": Certification,
     "gear_service_records": GearServiceRecord,
@@ -590,17 +587,16 @@ def _renamed(document: bytes) -> tuple[bytes, dict[str, str]]:
 
 
 async def _delete_through_the_api(db: AsyncSession, collection: str, uuid: uuid_pkg.UUID) -> None:
-    """What the collection's `DELETE` route does to its row, its Redis aside."""
+    """What the collection's `DELETE` route does to its row, its Redis aside. Commits."""
     if collection == "dives":
         dive_id = (await db.execute(select(Dive.id).where(Dive.uuid == uuid))).scalar_one()
-        await dive_files_module.delete_files_for_dive(db=db, dive_id=dive_id, commit=False)
-        await crud_dives.delete(db=db, uuid=uuid)
+        await dive_files_module.delete_dive(db, dive_id=dive_id)
     elif collection == "certifications":
         certification_id = (await db.execute(select(Certification.id).where(Certification.uuid == uuid))).scalar_one()
-        await certification_files.delete_files_for_certification(db=db, certification_id=certification_id, commit=False)
-        await crud_certifications.delete(db=db, uuid=uuid)
+        await certification_files.delete_certification(db, certification_id=certification_id)
     else:
-        await crud_gear_service_records.delete(db=db, uuid=uuid)
+        await db.execute(delete(GearServiceRecord).where(GearServiceRecord.uuid == uuid))
+    await db.commit()
 
 
 def _said(plan: Any, back: dict[str, str]) -> list[tuple[Any, ...]]:
@@ -612,13 +608,8 @@ def _said(plan: Any, back: dict[str, str]) -> list[tuple[Any, ...]]:
 
 
 class TestADeletedRecordIsNothingToAnImport:
-    """A record the caller deleted does not exist to an import: imported again it is created,
-    under the uuid its document gives it, and the deleted row gives that uuid up and stays
-    deleted with everything else it had.
-
-    The branch an `is_deleted=False` lookup would break in the worst way: it would call the
-    husk's uuid unclaimed, create against it, and hit the full unique index.
-    """
+    """A record the caller deleted does not exist to an import: its row is gone, so imported
+    again it is created under the uuid its document gives it, and then links."""
 
     @pytest.mark.asyncio
     async def test_a_deleted_dive_is_created_again_and_then_links(
@@ -627,10 +618,7 @@ class TestADeletedRecordIsNothingToAnImport:
         user, document = seeded
         dive = db.query(Dive).filter(Dive.user_id == user.id).one()
         dive_id, dive_uuid = dive.id, dive.uuid
-        dive.is_deleted = True
-        dive.deleted_at = datetime.now(UTC)
-        dive.notes = "edited after deletion"
-        db.commit()
+        await _delete_through_the_api(async_db, "dives", dive_uuid)
 
         plan = await _apply(async_db, user.id, document)
         again = await _apply(async_db, user.id, document)
@@ -638,42 +626,37 @@ class TestADeletedRecordIsNothingToAnImport:
         assert _counts(plan)["dives"] == (1, 0, 0, 0)
         assert ImportNoteCode.RECORD_SKIPPED not in _codes(plan)
         assert _counts(again)["dives"] == (0, 1, 0, 0)
-        rows = (
-            await async_db.execute(
-                select(Dive.id, Dive.uuid, Dive.is_deleted, Dive.notes)
-                .where(Dive.user_id == user.id)
-                .execution_options(populate_existing=True)
-            )
-        ).all()
-        [deleted] = [row for row in rows if row.id == dive_id]
-        [created] = [row for row in rows if row.id != dive_id]
-        assert (deleted.is_deleted, deleted.notes) == (True, "edited after deletion")
-        assert deleted.uuid != dive_uuid
-        assert (created.uuid, created.is_deleted) == (dive_uuid, False)
+        [created] = (await async_db.execute(select(Dive.id, Dive.uuid).where(Dive.user_id == user.id))).all()
+        assert created.uuid == dive_uuid
+        assert created.id != dive_id
 
     @pytest.mark.asyncio
     async def test_a_deleted_certification_and_service_record_are_created_again_and_then_link(
         self, seeded: Any, db: Session, async_db: AsyncSession
     ) -> None:
-        """Every importable soft-deleting table, not dives alone."""
+        """Every collection whose delete this change made real, not dives alone."""
         user, document = seeded
-        for model in (Certification, GearServiceRecord):
-            db.query(model).filter(model.user_id == user.id).update(
-                {"is_deleted": True, "deleted_at": datetime.now(UTC)}
-            )
-        db.commit()
+        uuids = {
+            "certifications": db.query(Certification.uuid).filter(Certification.user_id == user.id).scalar(),
+            "gear_service_records": db.query(GearServiceRecord.uuid)
+            .filter(GearServiceRecord.user_id == user.id)
+            .scalar(),
+        }
+        for collection, uuid in uuids.items():
+            await _delete_through_the_api(async_db, collection, uuid)
 
         plan = await _apply(async_db, user.id, document)
         again = await _apply(async_db, user.id, document)
 
-        for collection in ("certifications", "gear_service_records"):
+        for collection, uuid in uuids.items():
             assert _counts(plan)[collection] == (1, 0, 0, 0)
             assert _counts(again)[collection] == (0, 1, 0, 0)
-        for model in (Certification, GearServiceRecord):
-            flags = (await async_db.execute(select(model.is_deleted).where(model.user_id == user.id))).scalars().all()
-            assert sorted(flags) == [False, True]
+            model = _DELETED[collection]
+            assert (await async_db.execute(select(model.uuid).where(model.user_id == user.id))).scalars().all() == [
+                uuid
+            ]
 
-    @pytest.mark.parametrize("collection", list(_SOFT_DELETED))
+    @pytest.mark.parametrize("collection", list(_DELETED))
     @pytest.mark.asyncio
     async def test_the_same_import_with_the_deleted_row_or_without_it(
         self, seeded: Any, db: Session, async_db: AsyncSession, collection: str
@@ -688,7 +671,6 @@ class TestADeletedRecordIsNothingToAnImport:
         [record] = json.loads(mine)[collection]
         await _apply(async_db, deleted_here.id, mine)
         await _delete_through_the_api(async_db, collection, uuid_pkg.UUID(record["uuid"]))
-        await async_db.commit()
         without = json.loads(theirs)
         without[collection] = []
         await _apply(async_db, never_had.id, json.dumps(without).encode())
@@ -708,98 +690,46 @@ class TestADeletedRecordIsNothingToAnImport:
             return {name: value for name, value in values.items() if name != "id" and not name.endswith("_id")}
 
         assert written(made_here.values) == written(made_there.values)
-        model = _SOFT_DELETED[collection]
-        rows = (
-            await async_db.execute(select(model.uuid, model.is_deleted).where(model.user_id == deleted_here.id))
-        ).all()
-        assert sorted((str(row.uuid) == record["uuid"], row.is_deleted) for row in rows) == [
-            (False, True),
-            (True, False),
-        ]
+        model = _DELETED[collection]
+        rows = (await async_db.execute(select(model.uuid).where(model.user_id == deleted_here.id))).scalars().all()
+        assert [str(uuid) for uuid in rows] == [record["uuid"]]
 
     @pytest.mark.asyncio
-    async def test_another_account_s_deleted_row_remaps_the_record_as_a_live_one_does(
+    async def test_another_account_s_deleted_dive_leaves_its_uuid_free(
         self, seeded: Any, db: Session, async_db: AsyncSession
     ) -> None:
         user, document = seeded
-        db.query(Dive).filter(Dive.user_id == user.id).update({"is_deleted": True, "deleted_at": datetime.now(UTC)})
-        db.commit()
+        dive_uuid = db.query(Dive.uuid).filter(Dive.user_id == user.id).scalar()
+        await _delete_through_the_api(async_db, "dives", dive_uuid)
         destination = create_user(db)
 
         plan = await _apply(async_db, destination.id, document)
 
         assert _counts(plan)["dives"] == (1, 0, 0, 0)
-        assert ImportNoteCode.RECORD_REMAPPED_REFERENCES_FOLLOW in _codes(plan)
+        assert [record.uuid for record in plan.writable("dives")] == [dive_uuid]
+        assert not [note for note in plan.notes if note.collection == "dives"]
 
     @pytest.mark.asyncio
-    async def test_a_deleted_certification_s_cards_come_with_it(
+    async def test_a_deleted_dive_s_file_imported_again_is_stored_again_on_the_new_dive(
         self, db: Session, async_db: AsyncSession, tmp_path: Any, monkeypatch: Any
     ) -> None:
-        """The archive's card is restored onto the certification the import creates, and the
-        card a soft delete from the admin panel left on the deleted one stays where it is."""
-        monkeypatch.setattr(blob_store, "storage_root", lambda: tmp_path)
-        user = create_user(db)
-        certification = create_certification(db, user)
-        card = phone_jpeg(size=(32, 24), orientation=None)
-        digest = hashlib.sha256(card).hexdigest()
-        key = blob_store.new_key("certification-files", sha256=digest)
-        await blob_store.put(key, card)
-        db.add(
-            CertificationFile(
-                certification_id=certification.id,
-                side="front",
-                content_type="image/jpeg",
-                byte_size=len(card),
-                original_filename="front.jpg",
-                sha256=digest,
-                storage_key=key,
-            )
-        )
-        db.commit()
-        document = await _export(async_db, user.id, archive_paths=True)
-        front = parse_document(document)["certifications"][0]["front_file"]["archive_path"]
-        db.query(Certification).filter(Certification.id == certification.id).update(
-            {"is_deleted": True, "deleted_at": datetime.now(UTC)}
-        )
-        db.commit()
-
-        plan = await _apply(async_db, user.id, _zip_of(document, {front: card}), filename="logbook.zip")
-
-        assert _counts(plan)["certifications"] == (1, 0, 0, 0)
-        assert (plan.files_restored, plan.files_skipped) == (1, 0)
-        created = (
-            await async_db.execute(
-                select(Certification.id).where(Certification.user_id == user.id, Certification.is_deleted.is_(False))
-            )
-        ).scalar_one()
-        files = (await async_db.execute(select(CertificationFile.certification_id, CertificationFile.side))).all()
-        assert {tuple(row) for row in files if row.certification_id in (certification.id, created)} == {
-            (certification.id, "front"),
-            (created, "front"),
-        }
-
-    @pytest.mark.asyncio
-    async def test_a_file_a_deleted_dive_still_holds_is_the_new_dive_s(
-        self, db: Session, async_db: AsyncSession, tmp_path: Any, monkeypatch: Any
-    ) -> None:
-        """The account's own archive, re-imported after the admin panel's delete left the dive
-        its file: the file is the new dive's, held once, and nothing says it is stored
+        """The account's own archive, re-imported after the dive was deleted: its file went with
+        it, so the archive's copy is stored on the new dive, once, and nothing says it is stored
         elsewhere."""
         monkeypatch.setattr(blob_store, "storage_root", lambda: tmp_path)
         user = create_user(db)
         payload = b'{"deleted": "with its file"}'
         dive, digest = await _dive_with_a_file(db, async_db, user, payload)
         archive = await _own_archive(async_db, user.id, payload)
-        _soft_delete(db, dive)
+        dive_id = dive.id
+        await _delete_through_the_api(async_db, "dives", dive.uuid)
 
         plan = await _apply(async_db, user.id, archive, filename="logbook.zip")
 
         assert _counts(plan)["dives"] == (1, 0, 0, 0)
         assert (plan.files_restored, plan.files_skipped) == (1, 0)
         assert ImportNoteCode.FILE_SKIPPED not in _codes(plan)
-        created = (
-            await async_db.execute(select(Dive.id).where(Dive.user_id == user.id, Dive.is_deleted.is_(False)))
-        ).scalar_one()
+        [created] = (await async_db.execute(select(Dive.id).where(Dive.user_id == user.id))).scalars().all()
         stored = (
             (
                 await async_db.execute(
@@ -810,7 +740,7 @@ class TestADeletedRecordIsNothingToAnImport:
             .all()
         )
         assert stored == [created]
-        assert (await async_db.execute(select(Dive.is_deleted).where(Dive.id == dive.id))).scalar_one() is True
+        assert created != dive_id
 
 
 async def _archive_with_a_card(db: Session, async_db: AsyncSession, card: bytes) -> bytes:
@@ -1056,12 +986,6 @@ async def _own_archive(async_db: AsyncSession, user_id: int, payload: bytes) -> 
     document = await _export(async_db, user_id, archive_paths=True)
     member = parse_document(document)["dives"][0]["recordings"][0]["source_files"][0]["archive_path"]
     return _zip_of(document, {member: payload})
-
-
-def _soft_delete(db: Session, dive: Dive) -> None:
-    """The admin panel's delete: the row flagged, its files left where they are."""
-    db.query(Dive).filter(Dive.id == dive.id).update({"is_deleted": True, "deleted_at": datetime.now(UTC)})
-    db.commit()
 
 
 class TestFilesFollowTheirBytes:
@@ -5637,7 +5561,6 @@ class TestTheIntegerColumnCensus:
         ("dive", "trip_id"): "resolved from a row this import wrote",
         ("dive", "course_id"): "resolved from a row this import wrote",
         ("dive", "contact_id"): "resolved from a row this import wrote",
-        ("dive", "merged_into_id"): "written by a merge, never by an import",
         ("dive", "utc_offset_minutes"): "derived from a parsed UTC offset, which Python bounds at a day",
         ("dive_mixture", "id"): "the sequence's",
         ("dive_mixture", "dive_id"): "resolved from a row this import wrote",

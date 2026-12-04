@@ -20,6 +20,7 @@ from .dive_draft import DiveDraft
 from .dive_file import DiveFile
 from .dive_form_preset import DiveFormPreset
 from .dive_gear_item import DiveGearItem
+from .dive_merged_uuid import DiveMergedUuid
 from .dive_mixture import DiveMixture
 from .dive_person import DivePerson
 from .dive_profile import DiveProfile

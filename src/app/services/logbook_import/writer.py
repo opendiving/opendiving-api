@@ -141,6 +141,11 @@ from .staging import StagedFiles
 logger = logging.getLogger(__name__)
 
 
+class ImportDiveGoneError(Exception):
+    """A dive the plan writes a recording beneath was deleted while the import was applied,
+    which fails the apply whole."""
+
+
 def _read_digested(loaded: LoadedImport, path: str) -> tuple[bytes, str] | None:
     """One file's bytes and their SHA-256, or `None` when they cannot be had - in a thread,
     since inflating a member and hashing it both take as long as the file is large."""
@@ -240,10 +245,7 @@ class _Writer:
         }
 
     async def _write_row(self, collection: str, model: Any, record: PlannedRecord) -> int:
-        """Insert a new row, recording the id its document uuid now names - after the caller's
-        deleted row under that uuid, if there is one, has given it up for one nothing holds."""
-        if record.releases is not None:
-            await self._db.execute(update(model).where(model.id == record.releases).values(uuid=uuid7()))
+        """Insert a new row, recording the id its document uuid now names."""
         result = await self._db.execute(
             # `uuid` is spelled out rather than left to `PublicUUIDMixin`'s
             # `default_factory`: that is a dataclass-level default applied when the ORM
@@ -785,13 +787,7 @@ class _Writer:
     async def _place_dive_file(
         self, planned: PlannedFile, *, record_uuid: uuid_pkg.UUID, recording_id: int, dive_id: int
     ) -> bool:
-        """Store one dive-computer file on a recording, or move there the row of the same bytes a
-        deleted dive holds. Returns whether the recording now holds it."""
-        if planned.moves is not None:
-            await self._db.execute(
-                update(DiveFile).where(DiveFile.id == planned.moves).values(recording_id=recording_id, dive_id=dive_id)
-            )
-            return True
+        """Store one dive-computer file on a recording. Returns whether the recording now holds it."""
         stored = await self._store_blob(
             planned, kind=DIVE_FILE_KEY_KIND, collection="dives", record_uuid=record_uuid, sniff=False
         )

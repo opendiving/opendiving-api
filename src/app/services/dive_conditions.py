@@ -251,7 +251,6 @@ async def _candidates(db: AsyncSession, now: datetime, limit: int) -> list[_Cand
         .outerjoin(site, true())
         .outerjoin(DiveConditions, DiveConditions.dive_id == Dive.id)
         .where(
-            Dive.is_deleted.is_(False),
             User.is_deleted.is_(False),
             or_(stale, and_(Dive.start_time < tomorrow, or_(DiveConditions.id.is_(None), due, outdated))),
         )
@@ -318,7 +317,6 @@ async def _settle(
                 latitude,
                 longitude,
                 water,
-                Dive.is_deleted,
             )
             .select_from(Dive)
             .outerjoin(site, true())
@@ -326,7 +324,7 @@ async def _settle(
             .with_for_update(of=Dive)
         )
     ).one_or_none()
-    if current is None or current.is_deleted or tuple(current)[:6] != candidate.inputs:
+    if current is None or tuple(current) != candidate.inputs:
         await db.rollback()
         return False
 

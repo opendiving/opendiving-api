@@ -768,7 +768,7 @@ class TestYourSites:
         deleted_at = _own(db, diver)
         deleted = _dive_at(db, diver, deleted_at, datetime(2026, 8, 1, tzinfo=UTC))
         _sighting(db, deleted, species)
-        deleted.is_deleted = True
+        db.execute(delete(Dive).where(Dive.id == deleted.id))
         db.commit()
         shared = create_commons_site(db)
         save_dive_site(db, shared, user=diver)

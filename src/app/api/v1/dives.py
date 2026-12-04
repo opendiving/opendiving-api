@@ -11,7 +11,7 @@ from sqlalchemy import ColumnElement, delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ...api.dependencies import fetch_owned_or_raise, get_current_user, get_downloading_user
+from ...api.dependencies import fetch_owned_or_raise, get_current_user, get_downloading_user, hold_or_raise
 from ...api.integrity import write_or_422
 from ...core.db.database import async_get_db, release_read_transaction
 from ...core.exceptions.http_exceptions import (
@@ -117,9 +117,10 @@ from ...services.dive_files import (
     DiveFileAlreadyLinkedError,
     DiveFileConflictError,
     DiveFileNotFoundError,
+    DiveGoneError,
     InvalidDiveFileTokenError,
+    delete_dive,
     delete_dive_file,
-    delete_files_for_dive,
     derive_dive_fixes,
     ensure_room_to_attach,
     get_dive_file_sha256,
@@ -431,6 +432,11 @@ async def _get_owned_dive(db: AsyncSession, uuid: uuid_pkg.UUID, current_user: d
         schema=DiveReadInternal,
         not_found_message="Dive not found",
     )
+
+
+async def _hold_dive(db: AsyncSession, dive_id: int, *, for_delete: bool = False) -> None:
+    """Hold a dive the route resolved before it writes to it or beneath it - see `hold_or_raise`."""
+    await hold_or_raise(db, Dive, dive_id, not_found_message="Dive not found", for_delete=for_delete)
 
 
 # What one account may have the dive-file reader convert in an hour, across `POST /dive/parse` and
@@ -1259,6 +1265,7 @@ async def patch_dive(
     date-time ends that state.
     """
     db_dive = await _get_owned_dive(db, uuid, current_user)
+    await _hold_dive(db, db_dive.id)
     owner_id = db_dive.user_id
 
     update_data = values.model_dump(
@@ -1406,16 +1413,11 @@ async def erase_dive(
     for good, so the same file can be imported again into a fresh dive.
     """
     db_dive = await _get_owned_dive(db, uuid, current_user)
+    await _hold_dive(db, db_dive.id, for_delete=True)
     owner_id = db_dive.user_id
 
-    # The recordings go with the dive, and their files and profiles with them. The FK's
-    # `ON DELETE CASCADE` from `dive` can't do this: `crud_dives.delete` sets `is_deleted`,
-    # so no `DELETE FROM dive` ever runs. Leaving the rows would strand their bytes behind a
-    # dive nobody can open, and would keep each file's slot in the per-diver digest index -
-    # blocking a re-import of the same export into a fresh dive. Same reasoning as
-    # `erase_certification`.
-    await delete_files_for_dive(db=db, dive_id=db_dive.id, commit=False)
-    await crud_dives.delete(db=db, uuid=uuid)
+    await delete_dive(db, dive_id=db_dive.id)
+    await db.commit()
     await _after_dive_write(db, owner_id)
 
     return {"message": "Dive deleted"}
@@ -1490,6 +1492,7 @@ async def keep_dives_separate(
     404 when the dive does not exist or belongs to another account, exactly as `GET /dive/{uuid}`.
     """
     dive = await _get_owned_dive(db, uuid, current_user)
+    await _hold_dive(db, dive.id)
     owner_id = dive.user_id
 
     await keep_separate(db, user_id=owner_id, dive_id=dive.id)
@@ -1548,6 +1551,10 @@ async def merge_dives(
     nothing.
     """
     dives = [await _get_owned_dive(db, uuid, current_user) for uuid in values.dive_uuids]
+    # In one order whichever order the request named them in, so two merges sharing a dive
+    # cannot each hold one the other waits on.
+    for dive_id in sorted(dive.id for dive in dives):
+        await _hold_dive(db, dive_id, for_delete=True)
 
     try:
         merged = await dive_merge.merge_dives(db, dives)
@@ -1651,6 +1658,8 @@ async def write_dive_recording(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except DiveFileConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except DiveGoneError as exc:
+        raise NotFoundException("Dive not found") from exc
     except IntegrityError as exc:
         # A value the shaping let through and the database will not take. Every writable
         # column here is filled from a file rather than from a body, so this is a reader bug
@@ -1836,6 +1845,7 @@ async def erase_dive_file(
     The dive keeps everything that went through the form, its cylinders included.
     """
     db_dive = await _get_owned_dive(db, uuid, current_user)
+    await _hold_dive(db, db_dive.id)
 
     try:
         file_id, _ = await resolve_dive_file(db=db, dive_id=db_dive.id, uuid=fid)
@@ -1868,6 +1878,7 @@ async def erase_dive_recording(
     recording.
     """
     db_dive = await _get_owned_dive(db, uuid, current_user)
+    await _hold_dive(db, db_dive.id)
 
     try:
         recording_id = await resolve_recording(db=db, dive_id=db_dive.id, uuid=rid)
@@ -1906,6 +1917,7 @@ async def patch_dive_recording(
     unless the caller owns the dive, and 404 again when it has no such recording.
     """
     db_dive = await _get_owned_dive(db, uuid, current_user)
+    await _hold_dive(db, db_dive.id)
 
     try:
         recording_id = await resolve_recording(db=db, dive_id=db_dive.id, uuid=rid)

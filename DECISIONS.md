@@ -37,6 +37,13 @@ wrote alone during that overlap. The second deploy's own overlap still fails the
 writes and reads of the column until the switch: a failed write or job run, where the one-step drop
 fails every request.
 
+While the flagship serves only its owner, a drop may go in the revision that unmaps it: the build
+being replaced fails every request that reads or writes the table for one deploy, and the owner
+repeats a save made in that window. That buys one pull request where the rule costs two and
+scaffolding that exists only to be deleted. Once the flagship serves anyone else, the two-deploy
+rule holds without exception. A self-hosted instance stops before it starts, so neither shape gives
+it a window.
+
 ## Domain `CheckConstraint`s need a manual `ALTER TABLE` on existing DBs
 
 `DiveMixture` (`oxygen`/`helium` 0–100, `oxygen + helium <= 100`, `volume > 0`,
@@ -73,18 +80,14 @@ already leads on it, and `Index("ix_dive_dive_site_dive_id_position", "dive_id",
 
 The list endpoints (`_cached_read_dives`, `read_dive_sites`) run
 `WHERE user_id = ... ORDER BY <col> LIMIT ... OFFSET ...`; Postgres uses one index per scan and
-sorts separately, so single-column indexes on `user_id` and `is_deleted` cannot serve it. Each has
-one composite index matching its filter and sort, so the scan needs no sort step:
-`ix_dive_user_id_start_time` on `(user_id, start_time DESC) WHERE is_deleted = false`,
-`ix_dive_site_user_id_name` on `(user_id, name)`. Only `dive` is soft-deleted, so only its index
-carries the partial predicate; dive sites are hard-deleted. `read_trips` is no longer one of these:
-a trip stores no dates, so it sorts by an aggregate over `trip_part` that no index on `trip` can
-serve — see *A trip's list order is an aggregate, so the query is hand-written*.
+sorts separately, so a single-column index on `user_id` cannot serve it. Each has one composite
+index matching its filter and sort, so the scan needs no sort step: `ix_dive_user_id_start_time` on
+`(user_id, start_time DESC)`, `ix_dive_site_user_id_name` on `(user_id, name)`. The dive's also
+serves the `user_id` foreign key's lookups, so `dive` carries no plain index on it. `read_trips` is
+no longer one of these: a trip stores no dates, so it sorts by an aggregate over `trip_part` that no
+index on `trip` can serve — see *A trip's list order is an aggregate, so the query is hand-written*.
 `ix_dive_site_user_id_name` is separate from `ux_dive_site_user_id_name_location_lower`, which is
-keyed on `lower(name)` and cannot satisfy a case-sensitive `ORDER BY name`. No table keeps a
-standalone `is_deleted` index; other lookups filter by `id` or use a `user_id`-leading unique index.
-`DROP COLUMN is_deleted` silently takes a partial index with it — see *The row goes, and so does
-everything pointing at it*.
+keyed on `lower(name)` and cannot satisfy a case-sensitive `ORDER BY name`.
 
 ## `Mapped[X]` vs `Mapped[X | None]` on `MappedAsDataclass`
 
@@ -255,15 +258,15 @@ never `DiveCreate`/`DiveUpdate`/`DiveRead`.
 ## `recalculate_dive_stats`'s aggregate is backed by a covering index, not incremental counters
 
 `services/dive_stats.py`'s `recalculate_dive_stats` reruns `COUNT`/`MAX`/`SUM` over all of a user's
-non-deleted dives on every create, update and delete, synchronously — O(n) per write. Incremental
-counters (O(1) `total_dives`/`total_submerged_time`) are rejected: more complexity than per-user
-counts in the thousands justify, and read-modify-write counters need row locking, where a full
-recompute converges under concurrent writers by construction. Instead `ix_dive_user_id_stats` —
-`(user_id) INCLUDE (max_depth, submerged_time) WHERE is_deleted = false` — makes the aggregate an
-index-only scan. `max_depth`/`submerged_time` are `INCLUDE`d, not key columns; they are never
-filtered or sorted on. The aggregate uses `func.count()` (`COUNT(*)`), not `func.count(Dive.id)`:
-`id` is not in the index, so counting it forces a heap fetch per row and defeats the covering index;
-only then does `EXPLAIN (ANALYZE, BUFFERS)` show `Index Only Scan using ix_dive_user_id_stats` with
+dives on every create, update and delete, synchronously — O(n) per write. Incremental counters (O(1)
+`total_dives`/`total_submerged_time`) are rejected: more complexity than per-user counts in the
+thousands justify, and read-modify-write counters need row locking, where a full recompute converges
+under concurrent writers by construction. Instead `ix_dive_user_id_stats` —
+`(user_id) INCLUDE (max_depth, submerged_time)` — makes the aggregate an index-only scan.
+`max_depth`/`submerged_time` are `INCLUDE`d, not key columns; they are never filtered or sorted on.
+The aggregate uses `func.count()` (`COUNT(*)`), not `func.count(Dive.id)`: `id` is not in the index,
+so counting it forces a heap fetch per row and defeats the covering index; only then does
+`EXPLAIN (ANALYZE, BUFFERS)` show `Index Only Scan using ix_dive_user_id_stats` with
 `Heap Fetches: 0`. Revisit if a bulk-import endpoint lands (recompute once per batch).
 
 ## The Arq worker runs crons only, and nothing in the API enqueues
@@ -518,8 +521,8 @@ A dive uses an item when the item is in its gear list or is one of its cylinders
 `submerged_time` in the same statement — `BigInteger`, being a sum of a caller-supplied column. It
 is a single `UPDATE ... SET dive_count, dive_time` over a `UNION` of the two `(dive, item)` sources,
 guarded by `IS DISTINCT FROM` so the common case — editing a dive without touching its gear — does
-not rewrite every row the user owns. Only non-deleted dives count, so soft-deleting a dive takes it
-off its gear's figures on the next recalculation.
+not rewrite every row the user owns. Deleting a dive takes it off its gear's figures on the next
+recalculation.
 
 The admin panel's `GearItem` view can edit `dive_count`, but the value only survives until the
 owner's next dive mutation.
@@ -653,9 +656,9 @@ ones, also cap each interval (`INTERVAL_*_MAX`), because a threshold adds it to 
 unbounded one overflows its column or the calendar.
 
 `services.gear_service.recalculate_service_schedule` derives every due field from one baseline — the
-latest non-deleted record for the schedule, ordered `(serviced_on DESC, id DESC)`, falling back to
-`starts_on` and the schedule's two snapshots when the item has never been serviced. The `id`
-tie-break keeps two services entered for the same day from resolving arbitrarily.
+latest record for the schedule, ordered `(serviced_on DESC, id DESC)`, falling back to `starts_on`
+and the schedule's two snapshots when the item has never been serviced. The `id` tie-break keeps two
+services entered for the same day from resolving arbitrarily.
 
 `add_months` is hand-rolled with `calendar.monthrange` clamping rather than `dateutil`: "serviced 31
 August, again in 6 months" must land on 28 February, not overflow into March.
@@ -867,10 +870,10 @@ Deferred columns on the main table load by accident from a `get_multi` or an adm
 table cannot. `data` is *also* `deferred()`, so even a direct file-row query returns metadata unless
 `undefer` asks — which only `load_certification_file` does.
 
-`CertificationFile` has no `SoftDeleteMixin`: a soft-deleted blob holds bytes nothing can read.
-Files are hard-deleted, and `erase_certification` deletes them explicitly — `is_deleted` is
-application-level, so no `DELETE FROM certification` runs and the FK's `ON DELETE CASCADE` never
-fires. Same trap as `delete_files_for_dive`.
+`CertificationFile` has no `SoftDeleteMixin`: a soft-deleted blob holds bytes nothing can read. A
+certification's delete takes its file rows by the FK's `ON DELETE CASCADE`, which unlinks no stored
+object, so `delete_certification` reads their keys first and unlinks them after the commit, as
+`delete_dive` does for a dive's files.
 
 `PublicUUIDMixin`'s `uuid` has a **dataclass**-level `default_factory`, applied on ORM construction.
 `store_certification_file`'s Core-level `pg_insert(...)` upsert constructs nothing, so `uuid` must
@@ -986,17 +989,14 @@ retry beats `SELECT ... FOR UPDATE`.
 
 ## Deleting a dive hard-deletes its source file
 
-`erase_dive` calls `delete_files_for_dive` before `crud_dives.delete`, for the same reason
-`erase_certification` does: dive deletion is application-level (`is_deleted`), so no
-`DELETE FROM dive` runs and the FK's `ON DELETE CASCADE` never fires. `delete_files_for_dive`
-removes the dive's *recordings*, and the cascade from `dive_recording` takes their files and
-profiles with them — see *"A dive has recordings, and a file belongs to one of them"*.
-
-Leaving the rows would do more than strand bytes: a file keeps its slot in
-`ux_dive_file_user_id_sha256`, so re-importing the same export into a fresh dive would 409 against a
-dive the diver can no longer see. `DELETE /dive/{uuid}/file/{fid}` likewise hard-deletes rather than
-unlinking — a "delete" button that only hides the file is a worse trade than losing it from the
-corpus, and a raw device export is more identifying than a card scan.
+`erase_dive` deletes the dive's row through `delete_dive`, and the cascades take its recordings,
+their files and profiles, its link rows, cylinders and conditions row. A cascade unlinks no stored
+object, so `delete_dive` reads the files' keys before the row goes and unlinks them after the
+commit, as `delete_certification` does. The files' rows going frees their slots in
+`ux_dive_file_user_id_sha256`, so the same export can be imported again into a fresh dive.
+`DELETE /dive/{uuid}/file/{fid}` likewise hard-deletes rather than unlinking — a "delete" button
+that only hides the file is a worse trade than losing it from the corpus, and a raw device export is
+more identifying than a card scan.
 
 ## `source_file` is on the dive detail response only
 
@@ -1126,21 +1126,13 @@ In `store_recording_file`:
 which stays for re-extraction. Extraction never writes `dive` columns: `dive.max_depth` is the
 diver's record; profile `duration` is the sample span.
 
-## The profile's `ON DELETE CASCADE` never fires, so two explicit deletes do the work
+## A profile goes with its recording or its dive, by the cascade
 
-`dive_profile` carries two cascades. The one to `dive_recording` fires: recordings are hard-deleted,
-so removing one takes its profile and files with it. The one on `dive_profile.dive_id` is
-decoration: dive deletion is application-level (`is_deleted`), so no `DELETE FROM dive` ever runs —
-the trap `delete_files_for_dive` and `delete_files_for_certification` work around. The model
-docstring says so.
-
-`delete_profile_for_recording` on the file path and `delete_profiles_for_dive` on the dive path do
-the work: deleting a file re-derives what is left of its recording, deleting a dive takes every one.
-A profile never outlives its file, since one whose source is gone cannot be re-derived or checked.
-
-`gear_item` is hard-deleted, so its cascades fire. Dives are not, being the record the app exists to
-hold. See *"The row goes, and so does everything pointing at it"* and *"A dive has recordings, and a
-file belongs to one of them"*.
+`dive_profile` carries two cascades, and both fire: deleting a recording takes its profile and
+files, and deleting a dive takes every profile it holds. Deleting a file re-derives what is left of
+its recording (`delete_profile_for_recording`). A profile never outlives its file, since one whose
+source is gone cannot be re-derived or checked. See *"The row goes, and so does everything pointing
+at it"* and *"A dive has recordings, and a file belongs to one of them"*.
 
 ## `GET /dive/{uuid}/recording/{rid}/profile` uses an ETag, not `@cache`
 
@@ -2664,17 +2656,16 @@ gating two collaborators stops meaning one thing the moment the summary grows.
 ## Deleting a trip or a dive site can move its dives first, in one transaction
 
 `DELETE /trip/{uuid}` and `DELETE /dive-site/{uuid}` take an optional `move_dives_to={uuid}`. Given
-it, every live dive of the caller's that references the doomed resource is re-pointed at the
-replacement and then the resource is deleted, in one transaction; omitted, both routes are plain
-deletes.
+it, every dive of the caller's that references the doomed resource is re-pointed at the replacement
+and then the resource is deleted, in one transaction; omitted, both routes are plain deletes.
 
 Doing it client-side (`GET /dives?trip_uuid=X`, `PATCH /dive/{uuid}` per dive, then `DELETE`) is not
 atomic, is N+1 (forty dives, forty-one requests, each invalidating the dive caches) and is racy (a
 dive added after the last page fetch is missed); none of that is fixable from the client.
 
 Atomicity is the session: neither reassignment commits; both write through the request's session and
-`crud_*.delete` commits last, as `erase_dive` does with `delete_files_for_dive(commit=False)`.
-Anything raising in between makes `async_get_db` close the session and roll back, which is why
+`crud_*.delete` commits last, as `erase_dive` commits once `delete_dive` has run. Anything raising
+in between makes `async_get_db` close the session and roll back, which is why
 `tests/test_move_dives_on_delete.py` asserts call order. No schema change: two query parameters and
 three statements over existing columns.
 
@@ -2708,19 +2699,6 @@ to be deleted.
 The addressed resource keeps its 404 and gets it first: ownership is settled before the replacement
 is looked at, so a hand-crafted call cannot turn someone else's 404 into a 422 that confirms the
 uuid is real.
-
-## Move dives on delete: Soft-deleted dives stay where they are
-
-Both reassignments are scoped to `is_deleted = False`, and the scope protects nothing: both
-resources are hard-deleted, `dive.trip_id` is `ON DELETE SET NULL` and `dive_dive_site.dive_site_id`
-is `ON DELETE CASCADE`, and both fire on exactly the rows these statements decline to move, so a
-soft-deleted dive loses the association silently either way.
-
-Recorded rather than fixed, on the same grounds the loss is affordable: no surface renders a
-soft-deleted dive. Widening the scope to every dive is the obvious fix and not obviously right (it
-moves rows the diver cannot see onto a trip they did not choose), and the question disappears if
-dives ever go hard-delete. `reassign_dives_to_trip` and `replace_dive_site_on_dives` say so at the
-site. See *"The row goes, and so does everything pointing at it"*.
 
 ## Move dives on delete: The dive-site case is three set-based statements, not a loop
 
@@ -2765,13 +2743,14 @@ check: `trip_uuid: null` from a fresh read, the old value from cache, for an hou
 
 ## The row goes, and so does everything pointing at it
 
-`Trip`, `DiveSite`, `GearItem`, `GearSet` and `GearServiceSchedule` are hard-deleted:
-`DELETE FROM dive_site WHERE id = :id` is the whole implementation, and the `ON DELETE` rule on
-every referencing FK fires — `SET NULL` on `dive.trip_id` and
-`gear_service_record.gear_service_schedule_id`, `CASCADE` on `trip_part.trip_id`,
+Every model but `User` is hard-deleted (*"What is soft-deleted, and why"*). For `Trip`, `DiveSite`,
+`GearItem`, `GearSet` and `GearServiceSchedule`, `DELETE FROM dive_site WHERE id = :id` is the whole
+implementation, and the `ON DELETE` rule on every referencing FK fires — `SET NULL` on
+`dive.trip_id` and `gear_service_record.gear_service_schedule_id`, `CASCADE` on `trip_part.trip_id`,
 `dive_dive_site.dive_site_id`, `dive_gear_item.gear_item_id`, `gear_set_item.gear_item_id`,
 `gear_set_item.gear_set_id`, `gear_service_record.gear_item_id` and
-`gear_service_schedule.gear_item_id`.
+`gear_service_schedule.gear_item_id`. A dive's, a certification's or a service record's delete adds
+only the stored files' keys read first and what the route recalculates.
 
 Rejected: soft delete with `is_deleted` filters in `get_dive_sites_for_dive`,
 `get_gear_items_for_dives` and `get_gear_items_for_sets`, `_owned`'s resurrection in
@@ -2812,14 +2791,6 @@ that lost the response to `delete?move_dives_to=X` repeat the call for a definit
 half-fail, so there is no half state to disambiguate. `move_dives_to` runs in the same transaction,
 before the delete. Client-visible: a client treating 404 as "already gone" behaves correctly.
 
-## Accepted: a soft-deleted dive loses its site links on a `move_dives_to` delete
-
-`replace_dive_site_on_dives` scopes its `UPDATE` to live dives (`crud_dive_dive_sites.py`), so a
-soft-deleted dive's join rows are not moved and the `CASCADE` removes them. Its docstring's "either
-the whole log moved and this site is gone, or nothing happened" holds for the log a diver can see,
-not for the rows underneath. No surface renders a soft-deleted dive, so there is no visible
-consequence; recorded rather than fixed. It disappears if dives ever hard-delete too.
-
 ## What the cascade destroys: a gear item's service history, not a schedule's receipts
 
 Deleting a gear item destroys its service history: `gear_service_record.gear_item_id` is
@@ -2841,11 +2812,14 @@ stays.
 
 A partial index cannot serve a referential-integrity lookup: the cascade's
 `SELECT 1 FROM ONLY gear_service_record x WHERE gear_item_id = $1 FOR KEY SHARE OF x` carries no
-`is_deleted` clause, so Postgres seq-scans past its partial indexes. Hence the plain
-`ix_gear_service_record_gear_item_id` and `ix_gear_service_record_schedule_id`, not redundant, and
+`is_deleted` clause, so Postgres seq-scans past a partial index. Hence
 `ux_gear_service_schedule_item_kind_label` unpartitioned as the only index on
-`gear_service_schedule.gear_item_id`, a cascade target. `tests/test_foreign_key_indexes.py` counts a
-partial index as none; see *"Every foreign key column leads an index, and a test says so"*.
+`gear_service_schedule.gear_item_id`, a cascade target. Once the five indexes partial on a dive's, a
+certification's or a service record's flag are plain, each serves its leading column's lookups, and
+the plain index that only repeated that column goes: `ix_dive_user_id`, `ix_certification_user_id`,
+`ix_gear_service_record_gear_item_id`, `ix_gear_service_record_schedule_id`.
+`tests/test_foreign_key_indexes.py` counts a partial index as none; see *"Every foreign key column
+leads an index, and a test says so"*.
 
 ## Hard-deleting the five tables: The DDL
 
@@ -2857,9 +2831,7 @@ DELETE FROM gear_service_schedule WHERE is_deleted;  -- then gear_set, gear_item
 -- orphan counts over dive_dive_site, dive_gear_item, gear_set_item and dive.trip_id must all be 0
 ALTER TABLE trip DROP COLUMN is_deleted, DROP COLUMN deleted_at;  -- and the other four; silently drops ten indexes
 -- recreate those ten plain, matching the rewritten __table_args__
-CREATE INDEX ix_gear_service_record_gear_item_id ON gear_service_record (gear_item_id);
-CREATE INDEX ix_gear_service_record_schedule_id  ON gear_service_record (gear_service_schedule_id);
--- pg_indexes over the six tables must list 32 rows, diffable against create_all on a fresh DB
+-- pg_indexes over the six tables must match create_all on a fresh DB
 ```
 
 A nonzero orphan count means a constraint is missing, not that a sweep is needed. A name missing
@@ -2867,19 +2839,13 @@ from the final listing is an index that will not come back on its own.
 
 ## What is soft-deleted, and why
 
-`Dive`, `User`, `GearServiceRecord` and `Certification` keep `SoftDeleteMixin`. A dive is the
-irreplaceable record; `dive_profile` rows cascade, but `dive_file` keys files outside Postgres, read
-out before the row goes (*"The cascade cannot reach the files, and nothing warns you"*). `User`'s
-flag is a grace period: `is_deleted` means a purge is scheduled, the worker runs
-`DELETE FROM "user"` a fortnight later, and `POST /auth/restore` clears it meanwhile (*"Deleting an
-account is two changes with a fortnight between them"*). `GearServiceRecord` and `Certification` are
-leaves.
-
-`fetch_owned_or_raise` and `_owned` in `services/export/loader.py` filter on `is_deleted` only when
-the model carries the column: FastCRUD's `get_model_column` raises `ValueError` otherwise, so an
-unconditional `is_deleted=False` would 500 every `GET`/`PATCH`/`DELETE` through it. The check is on
-the model, not a per-call flag, so a soft-deleting table added later is filtered by default; the
-accident to avoid is a deleted dive in an export.
+`User` alone carries `SoftDeleteMixin`, and its flag is a grace period: `is_deleted` means a purge
+is scheduled, the worker runs `DELETE FROM "user"` a fortnight later, and `POST /auth/restore`
+clears it meanwhile (*"Deleting an account is two changes with a fortnight between them"*). Every
+other delete removes the row and the cascades take what points at it; a dive's, a certification's
+and a gear service record's included, since a flag on them hid rows no read could show and every
+read paid a predicate for it (*"No trash bin: deletes are final"*). `test_hard_delete.py` fails when
+another model takes the mixin, and no read tests a model for the flag.
 
 ## The resolve is a second statement, and a hard delete can race it
 
@@ -2897,21 +2863,23 @@ so `None` is a validation error; those are the only two shapes.
 `TestAVanishedGearItemDoesNotFiveHundred` in `tests/test_gear_service.py` stubs the two statements
 to disagree, at all four call sites.
 
-## The admin panel has no delete on the five hard-deleted models
+## The admin panel has no delete on the hard-deleted logbook models
 
-`admin/views.py` registers `Trip`, `DiveSite`, `GearItem`, `GearSet` and `GearServiceSchedule`
-without `"delete"`; `view`/`create`/`update` stay, apart from `DiveSite`'s `create`: a site is
-written with its owner's `saved_site` row, which the panel's form cannot add. FastCRUD's `delete`
-branches on the column's presence, so a registered delete would turn "flag one row" into "destroy
-the item, its schedules, its service records and every join row" with no cache invalidation — that
-lives only in the API routes (`services/cache_invalidation.py`), leaving Redis stale for the TTL.
-The panel is off by default.
+`admin/views.py` registers `Dive`, `Certification`, `GearServiceRecord`, `Trip`, `DiveSite`,
+`GearItem`, `GearSet` and `GearServiceSchedule` without `"delete"`; `view`/`create`/`update` stay,
+apart from `DiveSite`'s `create`: a site is written with its owner's `saved_site` row, which the
+panel's form cannot add. A panel delete is a bare `DELETE FROM`: the cascades take every row
+pointing at it, with no stored file unlinked, no figure or schedule recalculated and no cache
+invalidated, all of which live only in the API routes. Teaching the panel those is rejected; delete
+through the API. `DiveMergedUuid` is not registered at all. The panel is off by default.
 
-## No trash bin, and the decision is deferred
+## No trash bin: deletes are final
 
-There is no trash bin: nothing restores a deleted row and no endpoint names one. Deciding the real
-thing — `deleted_at`, a restore endpoint, a TTL purge job, UI — or adopting "deletes are final" as a
-stated stance is deferred, and stops being optional once there are users who are not the developer.
+Deleting a dive, a certification or any other logbook record removes its row, and a second delete of
+it is a 404. Nothing restores one: no restore route, no purge after a delay, no page of deleted
+records. Rejected: a trash bin, which keeps a flag and its predicate in every read and hidden rows
+an import has to step around, for an undo the clients never offered. The account alone keeps a grace
+period (*"What is soft-deleted, and why"*).
 
 ## `get_gear_item_uuids_by_id` filters nothing, and no call site indexes its mapping directly
 
@@ -4765,12 +4733,11 @@ because `/species/` is the one router that belongs to nobody. It is a hand-writt
 returning `{"data": …, "total_count": …}` for `paginated_response`, and the first paginated `/user/`
 route.
 
-Quiet properties: it reaches through `Dive.is_deleted` as `recalculate_dive_stats` does, since
-`dive_species` has no liveness and its `dive_id` cascade is dormant; its `total_count` equals
-`species_seen`; search is an `EXISTS` over `species_name`, not an alias-multiplying join;
-`first_seen`/`last_seen` use `array_agg(utc_offset_minutes ORDER BY start_time)[1]`, the same for
-`start_date_only`, and `combine_dive_start_time`, keeping offsets in
-`core/utils/datetime_offset.py`.
+Quiet properties: it reaches the owner through `dive` as `recalculate_dive_stats` does, since
+`dive_species` carries no `user_id`; its `total_count` equals `species_seen`; search is an `EXISTS`
+over `species_name`, not an alias-multiplying join; `first_seen`/`last_seen` use
+`array_agg(utc_offset_minutes ORDER BY start_time)[1]`, the same for `start_date_only`, and
+`combine_dive_start_time`, keeping offsets in `core/utils/datetime_offset.py`.
 
 `@cache` keys on `key_prefix` placeholders alone, so `SPECIES_LIFE_LIST_CACHE_KEY_PREFIX` carries
 `page` and `search` (`TestTheCacheKeyCarriesTheWholeQuery`) and sits under `user_{id}_dives:` for
@@ -5041,7 +5008,9 @@ name on a model it does not recognise: `test_migrations.py::TestMigrationsCoverE
 `test_picker_search.py::TestPageSizeCaps`, and `test_hard_delete.py::TestTheRegistryIsComplete`. The
 last's predicates live in `tests/helpers/model_metadata.py`, shared with `test_admin_config.py`; it
 walks `app/models/` and the mapper registry rather than `models/__init__.py`, and filters on `uuid`
-rather than `user_id`, which `DiveProfile` and `CertificationFile` lack.
+rather than `user_id`, which `DiveProfile`, `CertificationFile` and `DiveMergedUuid` lack. A model
+with a `uuid` and no delete of its own, as `DiveMergedUuid` has none, is named in
+`NOT_A_DIVERS_OWN_RESOURCE` with the reason.
 
 The second kind is a hand-written list a missing model escapes silently, so adding a model means
 walking it by hand: `TestListCacheKeys` and the search-column lists in `test_picker_search.py`
@@ -5851,10 +5820,11 @@ Spec §9's duplicate-member rule is a parsing rule — `json` keeps the last val
 
 ## A uuid is preserved, matched, created again or remapped, and which one is a property of the instance
 
-Every caller-owned collection takes one of four branches on a document uuid. Unclaimed: create under
-that uuid, preserving identity across instances. The caller's, live: nothing is written, counted as
-`linked` — the idempotence invariant. The caller's, soft-deleted: as unclaimed (next section).
-Another account's: mint a fresh uuid, create under it, remap every reference.
+Every caller-owned collection takes one of three branches on a document uuid. Unclaimed, a deleted
+record's among them: create under that uuid, preserving identity across instances (next section).
+The caller's: nothing is written, counted as `linked` — the idempotence invariant; a dive's uuid a
+merge removed is the caller's dive it joined (*"A merge is not a deletion"*). Another account's,
+merged-away uuids included: mint a fresh uuid, create under it, remap every reference.
 
 A fifth remap — two records of one collection claiming one uuid — is decided in
 `_claim_document_uuid` first and has its own note code; see *The two remaps are two codes, because
@@ -5869,16 +5839,11 @@ source-uuid provenance column, a schema-wide change for one corner case.
 
 ## To an import a deleted record does not exist
 
-A document record whose uuid is the caller's soft-deleted row (`Dive`, `Certification`,
-`GearServiceRecord`) is created as though the row were not there: the writer gives the row a uuid
-nothing holds, in the same transaction, and it stays deleted. Bytes only a deleted dive holds, as
-the admin panel's delete leaves them, move onto the recording that brings them. Rejected: skipping
-it, under which a deleted dive is never imported again; giving the uuid up at deletion, which owes a
-revision over every deleted row; a fresh uuid, under which a dive with no recording imported twice
-is two dives.
-
-The dedupe lookup branches on `is_deleted` rather than filtering it: an `is_deleted=False` query
-would call the husk's uuid unclaimed and hit the full `uuid` index.
+A deleted dive, certification or service record has no row, so a document record under its uuid is
+created under that uuid as though nothing ever claimed it, and bytes only it held are stored again
+as any new file's are. Rejected: skipping it, under which a deleted dive is never imported again; a
+fresh uuid, under which a dive with no recording imported twice is two dives. A merged-away dive is
+not a deleted one: its uuid resolves to the dive it joined (*"A merge is not a deletion"*).
 
 ## No uniqueness rule anywhere fails an import
 
@@ -6328,12 +6293,12 @@ and at most one `dive_profile`. One file per dive cannot represent two computers
 computer exported twice, or a Perdix surfacing mid-dive. What stays: `ux_dive_file_user_id_sha256`,
 so `reconcile()` asks about the dive, not the recording; `dive_file.dive_id` and
 `dive_profile.dive_id` as denormalised read keys; `dive_file.storage_key`. The `ON DELETE CASCADE`s
-from `dive_recording` really fire, unlike those from `dive` (deletion is `is_deleted`), so
-`services/dive_recordings.py` reads storage keys before deleting for `delete_after_commit`. Routes:
-`POST /dive/{uuid}/recordings` (not `PUT`: two different files are two additions),
-`GET`/`DELETE /dive/{uuid}/file/{fid}`, `GET /dive/{uuid}/recording/{rid}/profile`. The migration
-gives every dive with a file or profile one recording inheriting `start_time`, offset, `duration`
-and `max_depth`; device columns stay NULL until `backfill_tech_fields` re-parses.
+from `dive_recording` and from `dive` fire, so `services/dive_recordings.py` reads storage keys
+before deleting for `delete_after_commit`. Routes: `POST /dive/{uuid}/recordings` (not `PUT`: two
+different files are two additions), `GET`/`DELETE /dive/{uuid}/file/{fid}`,
+`GET /dive/{uuid}/recording/{rid}/profile`. The migration gives every dive with a file or profile
+one recording inheriting `start_time`, offset, `duration` and `max_depth`; device columns stay NULL
+until `backfill_tech_fields` re-parses.
 
 ## Recording identity is device plus start, and three gates use it
 
@@ -6429,14 +6394,18 @@ SAC. Fixes come from the files in attach order: one rule a client can predict.
 
 ## A merge is not a deletion
 
-`POST /dives/merge` writes `merged_into_id` on the dive it soft-deletes, which keeps its uuid; every
-read still finds it deleted. An import and `POST /dive-computers/known-dives` resolve that uuid
-through merges to the dive it joined (`merged_dives.py`). An import asks `merge_holding` before the
-same-recording gate: a record of the same computer whose start `holds_listed_start` places inside a
-merge's recording belongs to it, filling nothing and adding, unread, only files the account lacks. A
-recording no gate places whose file a live dive holds belongs there too, which finds merges made
-before the column. Rejected: marking those by when the loser was deleted, which a duplicate deleted
-by hand also satisfies; a table of former uuids, which no index holds apart from the dives' own.
+`POST /dives/merge` deletes every dive it absorbs and writes each one's uuid, and every uuid already
+merged into it, to `dive_merged_uuid` against the surviving dive, so a uuid is one lookup from its
+dive and never a chain. An import and `POST /dive-computers/known-dives` resolve a uuid there to the
+dive it joined (`merged_dives.py`, the planner's `_dive_rows_by_uuid`); deleting that dive takes its
+rows, and a uuid of another account's merge is remapped. No index holds those uuids apart from the
+dives' own, so the rule is held where they are written: a merge writes one in the transaction that
+deletes the row holding it, and an import never creates a dive under a uuid that resolves to one. An
+import asks `merge_holding` before the same-recording gate: a record of the same computer whose
+start `holds_listed_start` places inside a merge's recording belongs to it, filling nothing and
+adding, unread, only files the account lacks. A recording no gate places whose file a dive holds
+belongs there too. Rejected: keeping the merged-away rows soft-deleted, which keeps a flag and its
+predicate in every read; a list of uuids on the surviving row, which no unique index holds.
 
 ## `PlannedRecordingMatch` carries an ordinal, because a fill can land on a secondary recording
 
@@ -6601,8 +6570,8 @@ else notices a `ForeignKey(...)` lacking `index=True`: autogenerate and `alembic
   nothing; `trip_part.trip_id` and `dive_recording.user_id` depend on this.
 - A unique index, primary key or `UniqueConstraint` counts (`dive_file.user_id` via
   `ux_dive_file_user_id_sha256`); the last two are absent from `Table.indexes` and asked separately.
-- A partial index (`postgresql_where`) counts as none, the lookup carrying no predicate;
-  `ix_gear_service_record_gear_item_id` and `ix_gear_service_record_schedule_id` exist for this.
+- A partial index (`postgresql_where`) counts as none, the lookup carrying no predicate, which is
+  why `ux_gear_service_schedule_item_kind_label` may never gain one.
 
 `_leading_column_name` unwraps a `.desc()` `UnaryExpression` and requires a `Column`:
 `func.lower(label)` reports `.name` `"lower"` and covers nothing. No Postgres half: `alembic check`

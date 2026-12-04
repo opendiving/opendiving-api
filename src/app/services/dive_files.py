@@ -46,7 +46,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from uuid6 import uuid7
 
-from ..core.db.database import release_read_transaction
+from ..core.db.database import hold_row, release_read_transaction
 from ..core.security import verify_dive_file_token
 from ..core.utils.uploads import read_upload_within_limit, safe_filename
 from ..models.dive import Dive
@@ -64,7 +64,6 @@ from .dive_profiles import (
     NormalizedProfile,
     attribute_and_cap,
     delete_profile_for_recording,
-    delete_profiles_for_dive,
     fill_channels,
     get_existing_profile,
     load_stored_profile,
@@ -132,6 +131,10 @@ class DiveFileConflictError(Exception):
 
 class DiveFileNotFoundError(Exception):
     """No file of this dive under that uuid."""
+
+
+class DiveGoneError(Exception):
+    """The dive was deleted while the request was in flight."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -692,37 +695,6 @@ def pair_may_fill(pair: CylinderPair, *, trust_position: bool) -> bool:
     return not _mixes_disagree(row, incoming)
 
 
-def fold_tank_pressures(
-    absorbed: Sequence[DiveMixtureRead], survivor: Sequence[DiveMixtureRead], *, survivor_first: bool
-) -> dict[int, dict[str, float | None]]:
-    """A folded tank's start pressure from the earlier record and its end from the later, by
-    the surviving row's id, for a fold of two records.
-
-    `POST /dives/merge`'s by-side rule where one computer's records fold into one, as
-    `fold_backfill` repairs a two-record fold made before the rule existed: the records run
-    one after the other, so the earlier one's end is the tank at the restart,
-    not at the surface. A pair `pair_may_fill` would refuse is two tanks, and stays as the
-    fill leaves it; so does a tank either record has no start for, the pressures filling as a
-    pair. The later record's end falls back to the earlier's where it has none.
-    """
-    pairs, _ = pair_cylinders(absorbed, survivor)
-    pressures: dict[int, dict[str, float | None]] = {}
-    for pair in pairs:
-        earlier, later = (pair.row, pair.incoming) if survivor_first else (pair.incoming, pair.row)
-        if earlier.start_pressure is None or later.start_pressure is None:
-            continue
-        if not pair_may_fill(pair, trust_position=False):
-            continue
-        values = {
-            "start_pressure": earlier.start_pressure,
-            "end_pressure": earlier.end_pressure if later.end_pressure is None else later.end_pressure,
-        }
-        unchanged = values == {"start_pressure": pair.row.start_pressure, "end_pressure": pair.row.end_pressure}
-        if not unchanged and fill_is_storable(pair.row, values):
-            pressures[pair.row.id] = values
-    return pressures
-
-
 def _records_nothing_else(row: DiveMixtureRead, incoming: IncomingCylinder) -> bool:
     """Whether every member the row records, the label aside, the incoming cylinder records too."""
     return all(
@@ -1162,6 +1134,12 @@ async def store_recording_file(
     # `blob_store.new_key`.
     storage_key = blob_store.new_key(KEY_KIND, sha256=digest)
     stored_byte_size = await blob_store.put(storage_key, data)
+    # After the write, which no transaction is open across, and before every row: a dive deleted
+    # since the route resolved it takes the bytes just written with it here, since no row will.
+    if not await hold_row(db, Dive, dive_id):
+        await db.rollback()
+        await blob_store.delete(storage_key)
+        raise DiveGoneError
 
     try:
         if matched is not None:
@@ -1966,37 +1944,15 @@ async def delete_dive_file(db: AsyncSession, *, file_id: int, commit: bool = Tru
         await db.commit()
 
 
-async def delete_files_for_dive(db: AsyncSession, *, dive_id: int, commit: bool = True) -> None:
-    """Hard-delete every recording of a dive, and with them its files and profiles.
+async def delete_dive(db: AsyncSession, *, dive_id: int) -> None:
+    """Delete a dive's row, and once that commits every stored file it held. Does not commit.
 
-    The dive-deletion hook. The FK's `ON DELETE CASCADE` from `dive` can't do this for us:
-    deletion is application-level (`is_deleted`), so the route issues no `DELETE FROM dive` and
-    that cascade fires only in the account purge - the same reasoning as
-    `delete_files_for_certification`. The cascade
-    from `dive_recording` *does* fire, which is why removing the recordings is enough to take
-    the files and the profiles with them.
+    The cascades take its recordings, their files and profiles, its link rows, cylinders and
+    conditions row, and unlink no stored object - so the keys are read before the row goes.
     """
-    # By dive rather than through the recordings, which is a strict superset and one query
-    # fewer - and the keys have to be in hand before the cascade removes the rows naming them.
     keys = list((await db.execute(select(DiveFile.storage_key).where(DiveFile.dive_id == dive_id))).scalars())
-    await db.execute(delete(DiveRecording).where(DiveRecording.dive_id == dive_id))
-    # The cascade has already taken these, and the two statements below cost one empty
-    # `DELETE` each on every ordinary path. They stay because `recording_id` is the *only*
-    # thing tying a file or a profile to a recording, and a row that lost its recording by
-    # any route the cascade does not cover would otherwise outlive the dive it belongs to -
-    # keeping its slot in `ux_dive_file_user_id_sha256` and blocking a re-import of the same
-    # export into a fresh dive, which is the failure this function exists to prevent.
-    #
-    # Through `delete_profiles_for_dive` rather than a `DELETE` written out here, so that
-    # `models/dive_profile.py`'s "what actually removes these rows" is a function a reader can
-    # find. It said so while the statement was inline, which made the docstring false and the
-    # function dead in one move.
-    await delete_profiles_for_dive(db, dive_id=dive_id, commit=False)
-    await db.execute(delete(DiveFile).where(DiveFile.dive_id == dive_id))
+    await db.execute(delete(Dive).where(Dive.id == dive_id))
     blob_store.delete_after_commit(db, keys)
-    await derive_dive_fixes(db, dive_id=dive_id, clear=True)
-    if commit:
-        await db.commit()
 
 
 @dataclass(frozen=True, slots=True)

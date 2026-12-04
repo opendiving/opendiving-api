@@ -79,9 +79,7 @@ async def dive_activity(db: AsyncSession, user_id: int) -> list[DiveActivityPoin
     needed. `ix_dive_user_id_start_time` serves the filter and the sort together.
     """
     result = await db.execute(
-        select(Dive.start_time, Dive.utc_offset_minutes)
-        .where(Dive.user_id == user_id, Dive.is_deleted.is_(False))
-        .order_by(Dive.start_time)
+        select(Dive.start_time, Dive.utc_offset_minutes).where(Dive.user_id == user_id).order_by(Dive.start_time)
     )
 
     return bucket_by_day([(start_time, offset_minutes) for start_time, offset_minutes in result])

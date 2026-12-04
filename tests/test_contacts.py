@@ -649,29 +649,26 @@ class TestTheDatabase:
     async def test_deleting_a_contact_unlinks_all_five_references(
         self, db: Session, async_db: AsyncSession, diver: User
     ) -> None:
-        """`ON DELETE SET NULL` on every one, a hidden card's included: the rows survive and
-        keep everything else."""
+        """`ON DELETE SET NULL` on every one: the rows survive and keep everything else."""
         contact = create_contact(db, diver)
         contact_id, contact_uuid = contact.id, contact.uuid
         dive = create_dive(db, diver)
         course = create_course(db, diver)
-        live_card = create_certification(db, diver)
-        hidden_card = create_certification(db, diver)
+        card = create_certification(db, diver)
         record = create_gear_service_record(db, diver, create_gear_item(db, diver))
         trip = create_trip(db, diver)
-        for row in (dive, course, live_card, hidden_card, record):
+        for row in (dive, course, card, record):
             row.contact_id = contact_id
-        hidden_card.is_deleted = True
         db.commit()
         db.query(TripPart).filter(TripPart.trip_id == trip.id).update({"accommodation_contact_id": contact_id})
         db.commit()
         ids: list[tuple[type[Dive | Course | Certification | GearServiceRecord], int]] = [
             (Dive, dive.id),
             (Course, course.id),
-            (Certification, live_card.id),
+            (Certification, card.id),
             (GearServiceRecord, record.id),
         ]
-        hidden_id, trip_id = hidden_card.id, trip.id
+        trip_id = trip.id
 
         await crud_contacts.delete(db=async_db, uuid=contact_uuid)
 
@@ -680,8 +677,6 @@ class TestTheDatabase:
         for model, row_id in ids:
             stored: Any = db.get(model, row_id)
             assert stored is not None and stored.contact_id is None, model.__name__
-        hidden = db.get(Certification, hidden_id)
-        assert hidden is not None and hidden.contact_id is None
         (part,) = db.query(TripPart).filter(TripPart.trip_id == trip_id).all()
         assert part.accommodation_contact_id is None
 

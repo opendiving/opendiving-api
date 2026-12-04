@@ -53,8 +53,8 @@ from src.app.schemas.logbook_import import (
 from src.app.services import blob_store
 from src.app.services.dive_files import (
     FILLABLE_MIXTURE_FIELDS,
+    delete_dive,
     delete_dive_file,
-    delete_files_for_dive,
     store_recording_file,
 )
 from src.app.services.dive_numbering import suggest_dive_number
@@ -277,9 +277,7 @@ async def _on_the_form(db: AsyncSession, sync_db: Session, user: User, files: li
 
 
 async def _dive_ids(db: AsyncSession, user: User) -> list[int]:
-    rows = await db.execute(
-        select(Dive.id).where(Dive.user_id == user.id, Dive.is_deleted.is_(False)).order_by(Dive.start_time)
-    )
+    rows = await db.execute(select(Dive.id).where(Dive.user_id == user.id).order_by(Dive.start_time))
     return list(rows.scalars())
 
 
@@ -1076,12 +1074,10 @@ class TestRowsAndRefusals:
 
 
 async def _delete(db: AsyncSession, dive_uuid: uuid_pkg.UUID | None) -> None:
-    """`DELETE /dive/{uuid}`'s effect: the dive's files gone and the row flagged."""
+    """`DELETE /dive/{uuid}`'s effect: the dive and its files gone."""
     assert dive_uuid is not None
-    dive = (await db.execute(select(Dive).where(Dive.uuid == dive_uuid))).scalar_one()
-    await delete_files_for_dive(db, dive_id=dive.id, commit=False)
-    dive.is_deleted = True
-    dive.deleted_at = datetime.now(UTC)
+    dive_id = (await db.execute(select(Dive.id).where(Dive.uuid == dive_uuid))).scalar_one()
+    await delete_dive(db, dive_id=dive_id)
     await db.commit()
 
 
@@ -1114,8 +1110,8 @@ class TestADeletedDiveIsNewToAnImport:
         assert (once_more.outcome, once_more.uuid) == (ImportDiveOutcome.UNCHANGED, again.uuid)
         assert len(await _dive_ids(async_db, diver)) == 1
         assert await _count(async_db, DiveFile, diver) == 1
-        rows = (await async_db.execute(select(Dive.uuid, Dive.is_deleted).where(Dive.user_id == diver.id))).all()
-        assert sorted((row.uuid == again.uuid, row.is_deleted) for row in rows) == [(False, True), (True, False)]
+        rows = (await async_db.execute(select(Dive.uuid).where(Dive.user_id == diver.id))).scalars().all()
+        assert rows == [again.uuid]
 
     @pytest.mark.asyncio
     async def test_a_deleted_dive_with_no_recording_is_a_new_dive_and_then_that_dive(
@@ -1194,8 +1190,8 @@ class TestADeletedDiveIsNewToAnImport:
         assert len(await _dive_ids(async_db, diver)) == 2
         [stored] = (await _dive(async_db, eighth))["recordings"]
         assert len(stored["files"]) == 1
-        gone = (await async_db.execute(select(Dive.is_deleted).where(Dive.uuid == downloaded.uuid))).scalar_one()
-        assert gone is True
+        gone = (await async_db.execute(select(Dive.id).where(Dive.uuid == downloaded.uuid))).one_or_none()
+        assert gone is None
 
 
 class TestTheDiveRows:
@@ -1357,7 +1353,7 @@ class TestShearwaterCloud:
         rows = await db.execute(
             select(DiveProfile)
             .join(Dive, Dive.id == DiveProfile.dive_id)
-            .where(Dive.user_id == user.id, Dive.is_deleted.is_(False))
+            .where(Dive.user_id == user.id)
             .order_by(Dive.start_time)
         )
         return list(rows.scalars())
@@ -2118,11 +2114,7 @@ def _logged(db: Session, user: User, number: int, start: datetime) -> Dive:
 
 async def _numbers(db: AsyncSession, user: User) -> list[int]:
     """The account's dive numbers in date order, as the dive list reads them."""
-    rows = await db.execute(
-        select(Dive.dive_number)
-        .where(Dive.user_id == user.id, Dive.is_deleted.is_(False))
-        .order_by(Dive.start_time, Dive.id)
-    )
+    rows = await db.execute(select(Dive.dive_number).where(Dive.user_id == user.id).order_by(Dive.start_time, Dive.id))
     return list(rows.scalars())
 
 

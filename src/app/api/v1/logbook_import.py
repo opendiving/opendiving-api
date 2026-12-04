@@ -112,6 +112,7 @@ from ...services.logbook_import.imports import (
     refuse_while_pending,
 )
 from ...services.logbook_import.parts import FILE_FIELD
+from ...services.logbook_import.writer import ImportDiveGoneError
 from ..idempotency import IN_FLIGHT, find_hold, name_hold
 
 logger = logging.getLogger(__name__)
@@ -180,6 +181,9 @@ async def _enforce_at_once_limit(user_id: int) -> None:
 
 
 _IMPORT_GONE = "The import made under this Idempotency-Key has since been deleted or has expired."
+_DIVE_GONE = (
+    "A dive this import writes to was deleted while it was being applied, so nothing was written. Apply it again."
+)
 
 
 def _found(row: LogbookImport | None) -> LogbookImport:
@@ -378,7 +382,9 @@ async def create_logbook_import(
     any applied import. Under an `Idempotency-Key` the key alone names the upload, whatever the
     body: a repeat writes nothing and answers that import as it reads now, a repeat sent while the
     first is still running is a 409, and one sent once its import has been deleted or has expired
-    a 410. A request refused, or failing before its import is written, leaves the key unused.
+    a 410. A dive the upload writes to that is deleted while it runs is a 409 that writes nothing
+    and asks for the upload again. A request refused, or failing before its import is written,
+    leaves the key unused.
 
     Without `apply=true`, one import at a time: a 409 names the pending import while your
     account has one, on any device, and its body is not read. An upload overtaken by another of
@@ -440,7 +446,11 @@ async def _apply_at_once(
             await lock_account_imports(db, user_id=user_id)
             if await find_hold(db, user_id=user_id, route=route, key=idempotency_key) is not None:
                 raise HTTPException(status_code=409, detail=IN_FLIGHT)
-        applied = await apply_upload(db, user_id=user_id, batch=batch, newly_resolved_aphia_ids=newly_resolved)
+        try:
+            applied = await apply_upload(db, user_id=user_id, batch=batch, newly_resolved_aphia_ids=newly_resolved)
+        except ImportDiveGoneError as exc:
+            await db.rollback()
+            raise HTTPException(status_code=409, detail=_DIVE_GONE) from exc
         if idempotency_key is not None:
             name_hold(db, user_id=user_id, route=route, key=idempotency_key, status_code=201, record=applied)
         await db.commit()
@@ -569,7 +579,9 @@ async def apply_logbook_import(
     people, and one past it arrives not connected, with a note, rather than failing the
     import. It counts whether or not the import completes.
 
-    A 409 when the import is already applied, or another device's apply got there first. Rate
+    A 409 when the import is already applied, or another device's apply got there first, and a 409
+    that asks for the apply again when a dive it writes to was deleted while it ran, in which case
+    nothing was written. Rate
     limited per account, on a budget of its own; a request over it is a 429 and writes nothing. Files
     that would take your account past its storage limit refuse the import whole with a 413, which
     here also counts the archive's portrait if `portrait` takes it. 404 as `GET /import/{uuid}`.
@@ -587,9 +599,13 @@ async def apply_logbook_import(
         # device takes the row first is the one that applies. The other finds what it left.
         row = _found(await lock_import(db, user_id=user_id, uuid=uuid))
         refuse_unless_pending(row)
-        await apply_held(
-            db, row=row, user_id=user_id, batch=batch, check_in=choices.check_in_details, portrait=choices.portrait
-        )
+        try:
+            await apply_held(
+                db, row=row, user_id=user_id, batch=batch, check_in=choices.check_in_details, portrait=choices.portrait
+            )
+        except ImportDiveGoneError as exc:
+            await db.rollback()
+            raise HTTPException(status_code=409, detail=_DIVE_GONE) from exc
         await db.commit()
     await _invalidate_after_import(user_id)
     return JSONResponse(content=await import_body(db, row))

@@ -8,7 +8,6 @@ from ..models.gear_service_record import GearServiceRecord
 from ..models.gear_service_schedule import GearServiceSchedule
 from ..schemas.gear_service import (
     GearServiceRecordCreateInternal,
-    GearServiceRecordDelete,
     GearServiceRecordReadInternal,
     GearServiceRecordUpdate,
     GearServiceRecordUpdateInternal,
@@ -20,7 +19,7 @@ CRUDGearServiceRecord = FastCRUD[
     GearServiceRecordCreateInternal,
     GearServiceRecordUpdate,
     GearServiceRecordUpdateInternal,
-    GearServiceRecordDelete,
+    GearServiceRecordUpdate,
     GearServiceRecordReadInternal,
 ]
 crud_gear_service_records = CRUDGearServiceRecord(GearServiceRecord)
@@ -56,15 +55,14 @@ async def find_schedule_for_record(
 async def resolve_record_for_user(
     db: AsyncSession, record_uuid: uuid_pkg.UUID, user_id: int
 ) -> GearServiceRecord | None:
-    """Resolve a record's public `uuid` to its row, scoped to non-deleted records owned
-    by the given user. `None` covers both "doesn't exist" and "isn't yours" - see
+    """Resolve a record's public `uuid` to its row, scoped to records owned by the given
+    user. `None` covers both "doesn't exist" and "isn't yours" - see
     `resolve_schedule_for_user`.
     """
     result = await db.execute(
         select(GearServiceRecord).where(
             GearServiceRecord.uuid == record_uuid,
             GearServiceRecord.user_id == user_id,
-            GearServiceRecord.is_deleted.is_(False),
         )
     )
     return result.scalar_one_or_none()

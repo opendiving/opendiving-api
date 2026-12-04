@@ -515,7 +515,6 @@ async def _live_dives(db: AsyncSession, user_id: int, uuids: Sequence[str]) -> s
         select(Dive.uuid).where(
             Dive.uuid.in_([uuid_pkg.UUID(uuid) for uuid in uuids]),
             Dive.user_id == user_id,
-            Dive.is_deleted.is_(False),
         )
     )
     return {str(uuid) for uuid in rows.scalars()}

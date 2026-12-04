@@ -121,7 +121,7 @@ async def get_recent_volumes(db: AsyncSession, *, user_id: int, bound: datetime 
     statement = (
         select(DiveMixture.volume)
         .join(Dive, Dive.id == DiveMixture.dive_id)
-        .where(Dive.user_id == user_id, Dive.is_deleted.is_(False), DiveMixture.volume.is_not(None))
+        .where(Dive.user_id == user_id, DiveMixture.volume.is_not(None))
         .group_by(DiveMixture.volume)
         .order_by(func.max(Dive.start_time).desc(), DiveMixture.volume.asc())
         .limit(limit)

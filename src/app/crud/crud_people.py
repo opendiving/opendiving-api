@@ -38,12 +38,11 @@ PersonJoin = type[DivePerson] | type[TripPerson] | type[CoursePerson]
 
 
 def _dive_count() -> Any:
-    """The live dives naming the person - the rows of `dive_person` whose dive is not
-    soft-deleted, which is exactly what `GET /dives?person_uuid=` matches."""
+    """The dives naming the person, which is exactly what `GET /dives?person_uuid=` matches."""
     return (
         select(func.count(DivePerson.id))
         .join(Dive, Dive.id == DivePerson.dive_id)
-        .where(DivePerson.person_id == Person.id, Dive.is_deleted.is_(False))
+        .where(DivePerson.person_id == Person.id)
         .correlate(Person)
         .scalar_subquery()
     )

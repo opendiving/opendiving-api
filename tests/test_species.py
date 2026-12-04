@@ -34,7 +34,7 @@ import anyio
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import text
+from sqlalchemy import delete, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -50,6 +50,7 @@ from src.app.core.config import settings
 from src.app.core.exceptions.http_exceptions import NotFoundException
 from src.app.core.setup import create_application
 from src.app.crud.crud_dive_species import StoredSighting, get_species_for_dive, replace_species_for_dive
+from src.app.models.dive import Dive
 from src.app.models.dive_species import DiveSpecies
 from src.app.models.species import Species
 from src.app.models.species_name import SpeciesName
@@ -2824,10 +2825,9 @@ class TestSpeciesSeenIsDerived:
         assert stats.species_seen == 2
 
     @pytest.mark.asyncio
-    async def test_a_soft_deleted_dive_stops_contributing(self, db: Session, async_db: AsyncSession):
-        """`Dive` soft-deletes, so its `dive_species` rows survive the delete - the join
-        cascade never fires. Without the `is_deleted` filter the count would keep including
-        a species the diver only ever saw on a dive they removed."""
+    async def test_a_deleted_dive_stops_contributing(self, db: Session, async_db: AsyncSession):
+        """A deleted dive's `dive_species` rows go with it, so a species the diver only ever
+        saw on a dive they removed leaves the count."""
         user = create_user(db)
         live, doomed = create_dive(db, user), create_dive(db, user)
         seen_on_both, seen_only_on_doomed = create_species(db), create_species(db)
@@ -2840,7 +2840,7 @@ class TestSpeciesSeenIsDerived:
         )
         db.commit()
 
-        doomed.is_deleted = True
+        db.execute(delete(Dive).where(Dive.id == doomed.id))
         db.commit()
         stats = await recalculate_dive_stats(async_db, user_id=user.id)
 

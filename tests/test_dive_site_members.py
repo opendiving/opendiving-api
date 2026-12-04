@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import update
+from sqlalchemy import delete, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
@@ -614,7 +614,7 @@ class TestTheDatabase:
         assert read.tags == [tag.name]
 
     @pytest.mark.asyncio
-    async def test_the_summary_counts_live_dives_at_any_position(
+    async def test_the_summary_counts_the_dives_at_any_position(
         self, db: Session, async_db: AsyncSession, diver: User, other_diver: User
     ) -> None:
         """The second site of a drift dive was dived as much as the first, and a deleted dive
@@ -625,7 +625,7 @@ class TestTheDatabase:
         first = _dive(db, diver, start, max_depth=18.0, rating=4)
         second = _dive(db, diver, start + timedelta(days=2), max_depth=31.5, rating=None)
         third = _dive(db, diver, start + timedelta(days=4), max_depth=12.0, rating=2)
-        deleted = _dive(db, diver, start + timedelta(days=9), max_depth=60.0, rating=5, is_deleted=True)
+        deleted = _dive(db, diver, start + timedelta(days=9), max_depth=60.0, rating=5)
         _at(db, first, reef)
         _at(db, second, wall, reef)
         _at(db, third, wall)
@@ -638,6 +638,8 @@ class TestTheDatabase:
                 DiveSpecies(dive_id=deleted.id, species_id=create_species(db).id, position=0),
             ]
         )
+        db.commit()
+        db.execute(delete(Dive).where(Dive.id == deleted.id))
         db.commit()
         # Another diver's dive at this diver's site id is not this diver's: scoped by owner.
         _at(db, _dive(db, other_diver, start + timedelta(days=20), max_depth=99.0), reef)

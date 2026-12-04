@@ -428,7 +428,6 @@ def create_dive(
     *,
     trip: models.Trip | None = None,
     course: models.Course | None = None,
-    is_deleted: bool = False,
     max_depth: float | None = None,
 ) -> models.Dive:
     return _persist(
@@ -442,7 +441,6 @@ def create_dive(
             submerged_time=1800,
             max_depth=max_depth,
             notes="",
-            is_deleted=is_deleted,
         ),
     )
 
@@ -485,7 +483,7 @@ def create_dive_log(
     Separate from `create_dive` rather than layered on it: this exists to arrange a *log*
     whose ordering is the thing under test, so it takes dive numbers and days as data and
     commits the whole set at once. `overrides` reaches the model directly, which is how a
-    test seeds `is_deleted`/`deleted_at`, a `utc_offset_minutes` or a depth and duration.
+    test seeds a `utc_offset_minutes` or a depth and duration.
     They apply to every dive in the call, so a log whose rows differ in one of them takes
     two calls.
     """

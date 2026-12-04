@@ -1,5 +1,7 @@
 from collections.abc import AsyncGenerator
+from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.asyncio.session import AsyncSession
 from sqlalchemy.orm import DeclarativeBase, MappedAsDataclass
@@ -57,3 +59,19 @@ async def release_read_transaction(db: AsyncSession) -> None:
     *before* releasing for exactly this reason.
     """
     await db.rollback()
+
+
+async def hold_row(db: AsyncSession, model: Any, row_id: int, *, for_delete: bool = False) -> bool:
+    """Lock a row for the rest of the transaction against a concurrent delete of it, and say whether
+    it is still there.
+
+    A write to a row or beneath it holds the row `FOR KEY SHARE`, which a delete of it waits on and
+    nothing else does; the delete holds it `FOR UPDATE` before it reads the keys of the stored objects
+    it unlinks. Whichever comes second meets the first's commit: a write coming second finds the row
+    gone and writes nothing, and a delete coming second reads the keys the write left. The hold is
+    taken before the write, since a row inserted beneath a vanished one fails its foreign key, a 500,
+    and a stored object written for it would be named by no row.
+    """
+    statement = select(model.id).where(model.id == row_id)
+    statement = statement.with_for_update() if for_delete else statement.with_for_update(read=True, key_share=True)
+    return await db.scalar(statement) is not None

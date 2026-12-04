@@ -221,7 +221,6 @@ async def find_card_front(
             .where(
                 Certification.uuid == certification_uuid,
                 Certification.user_id == link.user_id,
-                Certification.is_deleted.is_(False),
                 CertificationFile.side == CertificationSide.FRONT.value,
             )
         )

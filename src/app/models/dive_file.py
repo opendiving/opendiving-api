@@ -44,11 +44,9 @@ class DiveFile(Base, PublicUUIDMixin, TimestampMixin):
     every dive list. That reasoning predates the move (it was about a `bytea`) and
     survives it.
 
-    No `SoftDeleteMixin`. A soft-deleted row holds a file nothing can read; these are
-    hard-deleted, including when their dive is soft-deleted (see `erase_dive`) - which
-    also frees the per-diver digest slot below, so re-importing the same export into a new
-    dive isn't blocked by a dive the diver can no longer see. The stored file goes with the
-    row, unlinked after the deleting transaction commits.
+    Deleting the row frees the per-diver digest slot below, so the same export can be imported
+    again into a new dive once its dive is deleted. The stored file goes with the row,
+    unlinked after the deleting transaction commits.
     """
 
     __tablename__ = "dive_file"

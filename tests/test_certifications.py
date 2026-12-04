@@ -320,6 +320,7 @@ class TestPatchCourseLink:
 
         stored = _internal_certification()
         monkeypatch.setattr(certifications_module, "_get_owned_certification", AsyncMock(return_value=stored))
+        monkeypatch.setattr(certifications_module, "_hold_certification", AsyncMock())
         monkeypatch.setattr(certifications_module.crud_certifications, "update", fake_update)
         monkeypatch.setattr(certifications_module, "resolve_course_id_for_user", AsyncMock(return_value=88))
         monkeypatch.setattr(certifications_module, "invalidate_certification_caches", AsyncMock())
@@ -390,6 +391,7 @@ class TestACourseThatVanishesMidWrite:
         monkeypatch.setattr(
             certifications_module, "_get_owned_certification", AsyncMock(return_value=_internal_certification())
         )
+        monkeypatch.setattr(certifications_module, "_hold_certification", AsyncMock())
         monkeypatch.setattr(certifications_module, "resolve_course_id_for_user", AsyncMock(return_value=88))
         monkeypatch.setattr(certifications_module, "invalidate_certification_caches", stubs["invalidate"])
         return stubs
@@ -703,7 +705,7 @@ class TestExpiringOverview:
         # of the point - none of the undated ones can ever appear on a renewals card.
         assert "certification.expires_on IS NOT NULL" in statement
         assert "certification.user_id = 7" in statement
-        assert "certification.is_deleted IS false" in statement
+        assert "is_deleted" not in statement
 
     @pytest.mark.asyncio
     async def test_sorts_soonest_first(self) -> None:
@@ -777,14 +779,14 @@ class TestListOrderingSql:
         assert "ORDER BY certification.certified_on DESC NULLS LAST, certification.uuid DESC" in statement
 
     @pytest.mark.asyncio
-    async def test_is_scoped_to_the_caller_and_excludes_deleted_rows(self) -> None:
+    async def test_is_scoped_to_the_caller_alone(self) -> None:
         db = self._db()
 
         await get_certifications_page(db, user_id=7, offset=0, limit=10)
 
         statement = str(db.execute.await_args.args[0].compile(compile_kwargs={"literal_binds": True}))
         assert "certification.user_id = 7" in statement
-        assert "certification.is_deleted IS false" in statement
+        assert "is_deleted" not in statement
 
     @pytest.mark.asyncio
     async def test_counts_the_same_rows_it_pages_over(self) -> None:
@@ -797,7 +799,7 @@ class TestListOrderingSql:
         count_statement = str(db.scalar.await_args.args[0].compile(compile_kwargs={"literal_binds": True}))
         assert "count(*)" in count_statement
         assert "certification.user_id = 7" in count_statement
-        assert "certification.is_deleted IS false" in count_statement
+        assert "is_deleted" not in count_statement
 
 
 @pytest.mark.skipif(not db_available(), reason="No database connection available")

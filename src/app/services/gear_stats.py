@@ -25,9 +25,7 @@ async def recalculate_gear_dive_counts(db: AsyncSession, user_id: int, commit: b
     common case - a dive edit that doesn't touch its gear - doesn't rewrite the user's
     whole gear table and churn `updated_at`-adjacent tuple versions for nothing.
     """
-    # Only dives that are still live (`is_deleted = false`) count, so soft-deleting a dive
-    # takes it off its gear's figures on the next recalculation.
-    live = (Dive.user_id == user_id, Dive.is_deleted.is_(False))
+    live = (Dive.user_id == user_id,)
     uses = union(
         select(DiveGearItem.dive_id, DiveGearItem.gear_item_id, Dive.submerged_time)
         .join(Dive, Dive.id == DiveGearItem.dive_id)

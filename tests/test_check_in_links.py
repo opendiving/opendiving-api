@@ -17,7 +17,7 @@ import pytest
 import pytest_asyncio
 from fastapi import UploadFile
 from pydantic import ValidationError
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 from uuid6 import uuid7
@@ -46,7 +46,7 @@ from src.app.schemas.checkin_link import (
 )
 from src.app.schemas.user import UserRead
 from src.app.schemas.user_picture import PictureCrop
-from src.app.services.certification_files import store_certification_file
+from src.app.services.certification_files import delete_certification, store_certification_file
 from src.app.services.checkin_links import CHECKIN_LINK_TTL, CardFront
 from src.app.services.user_pictures import AVATAR_FRAME, PORTRAIT_FRAME, store_picture
 from tests.conftest import db_available
@@ -386,8 +386,10 @@ class TestAgainstPostgres:
             user_id=diver.id, agency="other", agency_other="CMAS Egypt", name="2 Star", certified_on=date(2019, 1, 1)
         )
         dateless = Certification(user_id=diver.id, agency="ssi", name="Nitrox", certification_number="N-9")
-        deleted = Certification(user_id=diver.id, agency="padi", name="Gone", is_deleted=True)
+        deleted = Certification(user_id=diver.id, agency="padi", name="Gone")
         db.add_all([newest, older, dateless, deleted])
+        db.commit()
+        db.execute(delete(Certification).where(Certification.id == deleted.id))
         db.commit()
         await store_certification_file(
             async_db,
@@ -547,7 +549,7 @@ class TestAgainstPostgres:
         diver, stranger = create_user(db), create_user(db)
         pdf_card = Certification(user_id=diver.id, agency="padi", name="Scanned")
         bare_card = Certification(user_id=diver.id, agency="padi", name="Bare")
-        deleted_card = Certification(user_id=diver.id, agency="padi", name="Deleted", is_deleted=True)
+        deleted_card = Certification(user_id=diver.id, agency="padi", name="Deleted")
         strangers_card = Certification(user_id=stranger.id, agency="padi", name="Theirs")
         db.add_all([pdf_card, bare_card, deleted_card, strangers_card])
         db.commit()
@@ -574,10 +576,13 @@ class TestAgainstPostgres:
                 side=CertificationSide.FRONT,
                 upload=_upload(image, "f.png"),
             )
+        deleted_uuid = deleted_card.uuid
+        await delete_certification(async_db, certification_id=deleted_card.id)
+        await async_db.commit()
         token = await _mint(http, sign_in, diver)
         dead = _dead(await http.get("/api/v1/checkin/never-minted/portrait"))
 
-        for card_uuid in (pdf_card.uuid, bare_card.uuid, deleted_card.uuid, strangers_card.uuid, "not-a-uuid"):
+        for card_uuid in (pdf_card.uuid, bare_card.uuid, deleted_uuid, strangers_card.uuid, "not-a-uuid"):
             assert _dead(await http.get(f"/api/v1/checkin/{token}/certification/{card_uuid}/front")) == dead
         assert (await http.get(f"/api/v1/checkin/{token}/certification/{bare_card.uuid}/back")).status_code == 404
 

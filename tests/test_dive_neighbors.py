@@ -17,12 +17,13 @@ ownership check and the cache, which is a question about the call, not about the
 """
 
 import uuid as uuid_pkg
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, timedelta
 from fnmatch import fnmatch
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 from uuid6 import uuid7
@@ -203,7 +204,9 @@ class TestFindDiveNeighbors:
     @pytest.mark.asyncio
     async def test_deleted_dives_are_skipped(self, db: Session, async_db: AsyncSession, diver: User) -> None:
         first, _ = create_dive_log(db, diver, (1, 0), (3, 3))
-        create_dive_log(db, diver, (2, 1), is_deleted=True, deleted_at=datetime.now(UTC))
+        [deleted] = create_dive_log(db, diver, (2, 1))
+        db.execute(delete(Dive).where(Dive.id == deleted.id))
+        db.commit()
 
         neighbors = await _neighbors_of(async_db, first)
 

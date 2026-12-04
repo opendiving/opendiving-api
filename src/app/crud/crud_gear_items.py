@@ -111,11 +111,7 @@ async def get_gear_item_uuids_by_id(db: AsyncSession, gear_item_ids: list[int]) 
     itself - but the caller reads those rows in a *separate statement* from this one, and
     the session runs at READ COMMITTED, so a `DELETE /gear-item/{uuid}` committing in
     between leaves an id here that resolves to nothing. The list routes drop the row; the
-    single-resource routes 404, the answer they would have given a moment later anyway.
-
-    That window is new. Through the soft-delete era the `gear_item` row survived its own
-    deletion, so this lookup could not miss whatever the timing, and indexing directly was
-    safe for a reason that stopped holding when the delete became real. See
+    single-resource routes 404, the answer they would have given a moment later anyway. See
     "`get_gear_item_uuids_by_id` filters nothing, and no call site indexes its mapping directly" in
     DECISIONS.md for why the mapping is nonetheless still unfiltered.
     """

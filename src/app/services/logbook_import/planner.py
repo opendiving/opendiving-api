@@ -18,11 +18,10 @@ Four rules run through everything below, and each is the format's rather than th
   object when the *caller* already owns it, and is remapped to a fresh one when it belongs
   to somebody else - so a cross-instance migration keeps identity and a cross-account copy
   gets its own.
-- **A record the caller deleted does not exist to an import.** It is created under its
-  uuid as though nothing claimed it, the deleted row giving that uuid up as it is written
-  and staying deleted, and nothing the import says speaks of it. A merge is not a deletion:
-  a dive merged into another resolves to the dive it joined, and so does a reading of one
-  record of a merged dive, or a file the logbook already holds.
+- **A record the caller deleted does not exist to an import.** Its row is gone, so it is
+  created under its uuid as though nothing ever claimed it. A merge is not a deletion: a
+  dive merged into another resolves to the dive it joined (`dive_merged_uuid`), and so does
+  a reading of one record of a merged dive, or a file the logbook already holds.
 - **Nothing is invented** (spec §5.4). A member the document omits imports as absent; where
   the column cannot hold absent and no default honestly means "not recorded", the *record*
   is skipped and reported rather than filled in.
@@ -61,6 +60,7 @@ from ...models.contact import Contact
 from ...models.course import Course
 from ...models.dive import Dive
 from ...models.dive_file import DiveFile
+from ...models.dive_merged_uuid import DiveMergedUuid
 from ...models.dive_recording import DiveRecording
 from ...models.dive_site import DiveSite
 from ...models.gear_item import GearItem
@@ -142,7 +142,6 @@ from ..dive_recordings import (
     load_candidates,
 )
 from ..libdivecomputer import LIBDIVECOMPUTER, Descriptor, descriptor_from, fallback_start_from
-from ..merged_dives import resolve_merges
 from ..person_connections import (
     Account,
     accounts_by_uuid,
@@ -271,10 +270,6 @@ class PlannedFile:
     # A dive-computer original's tag, kept on the row for its reader (`models/dive_file.py`).
     descriptor: Descriptor | None = None
     fallback_start: datetime | None = None
-    # The row of the same bytes a deleted dive still holds, which the writer moves onto the
-    # recording rather than storing the bytes a second time: to an import those bytes are not
-    # the account's, and once written they are held once.
-    moves: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -442,9 +437,6 @@ class PlannedRecord:
     canonical_source_uuid: uuid_pkg.UUID | None = None
     values: dict[str, Any] = field(default_factory=dict)
     children: dict[str, Any] = field(default_factory=dict)
-    # The caller's deleted row under `uuid`, which the writer gives a uuid nothing else holds
-    # in the transaction that creates this record.
-    releases: int | None = None
 
 
 @dataclass(slots=True)
@@ -532,7 +524,6 @@ class _ExistingRow:
     id: int
     # Null on a Commons record, the one row no account owns.
     user_id: int | None
-    is_deleted: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -876,13 +867,11 @@ class _Planner:
         # `recording_id`, so it cannot serve two either. The file is skipped and reported; the
         # dive is not.
         self._claimed_digests: dict[str, int | None] = {}
-        # Of those the account holds, where each is on a live dive: what places a document
-        # recording no gate places (`_held_on`). And the file rows of the ones only a deleted
-        # dive holds, which are not the account's to an import (`PlannedFile.moves`).
+        # Of those the account holds, where each is: what places a document recording no gate
+        # places (`_held_on`).
         self._held_on: dict[str, _HeldFile] = {}
-        self._released_files: dict[str, int] = {}
         # The document's dive uuids that name a dive merged into one the caller has, whose link
-        # says so (`_through_merges`).
+        # says so (`_dive_rows_by_uuid`).
         self._merged_away: set[uuid_pkg.UUID] = set()
         # Incoming recordings that belong to dives this account already has - see
         # `PlannedRecordingMatch`. Filled by `_plan_dives`, walked by the writer.
@@ -988,27 +977,36 @@ class _Planner:
     # ------------------------------------------------------------------ lookups
 
     async def _rows_by_uuid(self, model: Any, uuids: Sequence[uuid_pkg.UUID]) -> dict[uuid_pkg.UUID, _ExistingRow]:
-        """Every row on the instance carrying one of these uuids, deleted ones included.
+        """Every row on the instance carrying one of these uuids.
 
-        **Branching on `is_deleted` rather than filtering it is the whole point.** The
-        repo's habitual `is_deleted=False` lookup would report a soft-deleted husk's uuid
-        as unclaimed, and the *full* unique index on `uuid` would refuse the insert: the
-        record is created under that uuid only once the writer has given the husk another
-        (`PlannedRecord.releases`). No `user_id` filter either: a uuid owned by another
-        account is what the remap branch is for, and a query that could not see it would
-        collide instead.
+        No `user_id` filter: a uuid owned by another account is what the remap branch is for,
+        and a query that could not see it would collide with the unique index instead.
         """
         if not uuids:
             return {}
-        deleted = getattr(model, "is_deleted", None)
-        columns = [model.uuid, model.id, model.user_id]
-        if deleted is not None:
-            columns.append(deleted)
-        rows = await self._db.execute(select(*columns).where(model.uuid.in_(set(uuids))))
-        return {
-            row[0]: _ExistingRow(id=row[1], user_id=row[2], is_deleted=bool(row[3]) if deleted is not None else False)
-            for row in rows
-        }
+        rows = await self._db.execute(select(model.uuid, model.id, model.user_id).where(model.uuid.in_(set(uuids))))
+        return {row.uuid: _ExistingRow(id=row.id, user_id=row.user_id) for row in rows}
+
+    async def _dive_rows_by_uuid(self, uuids: Sequence[uuid_pkg.UUID]) -> dict[uuid_pkg.UUID, _ExistingRow]:
+        """`_rows_by_uuid` for dives, where a uuid a merge removed names the dive it joined.
+
+        A merged-away uuid is the caller's dive to the uuid rules, linked with the note that
+        says why, or another account's, remapped as another account's dive is: no dive is ever
+        created under a uuid that resolves to one.
+        """
+        existing = await self._rows_by_uuid(Dive, uuids)
+        if not uuids:
+            return existing
+        merged = await self._db.execute(
+            select(DiveMergedUuid.uuid, Dive.id, Dive.user_id)
+            .join(Dive, Dive.id == DiveMergedUuid.dive_id)
+            .where(DiveMergedUuid.uuid.in_(set(uuids)))
+        )
+        for row in merged:
+            existing[row.uuid] = _ExistingRow(id=row.id, user_id=row.user_id)
+            if row.user_id == self._user_id:
+                self._merged_away.add(row.uuid)
+        return existing
 
     async def _existing_by_key(
         self,
@@ -1044,31 +1042,26 @@ class _Planner:
         row = existing.get(source_uuid)
         if row is None:
             return PlannedRecord(action=Action.CREATE, source_uuid=source_uuid, uuid=source_uuid)
-        if row.user_id != self._user_id:
-            # Somebody else's row. Nothing about it is readable from here and nothing about
-            # it changes: the import mints a fresh identity, and every reference to the
-            # document's uuid follows it, which is what keeps the copy internally
-            # consistent. Idempotence is impossible on this branch by construction - see
-            # `DECISIONS.md` - and the review saying so is the honest guard.
-            self._note(
-                ImportNoteCode.RECORD_REMAPPED_REFERENCES_FOLLOW,
-                "That identifier already belongs to another account here, so this record was imported under a new "
-                "one. Every reference to it was updated to match.",
-                collection=collection,
-                uuid=source_uuid,
-            )
-            return PlannedRecord(
-                action=Action.CREATE, source_uuid=source_uuid, uuid=self._minted.mint(collection, source_uuid)
-            )
-        # The caller's own row, and deleted, since `_linked` answers for a live one. To an
-        # import a deleted record does not exist: the record is created under its uuid, and
-        # the deleted row gives that uuid up when it is written, staying deleted.
-        return PlannedRecord(action=Action.CREATE, source_uuid=source_uuid, uuid=source_uuid, releases=row.id)
+        # Somebody else's row, since `_linked` answers for the caller's. Nothing about it is
+        # readable from here and nothing about it changes: the import mints a fresh identity,
+        # and every reference to the document's uuid follows it, which is what keeps the copy
+        # internally consistent. Idempotence is impossible on this branch by construction -
+        # see `DECISIONS.md` - and the review saying so is the honest guard.
+        self._note(
+            ImportNoteCode.RECORD_REMAPPED_REFERENCES_FOLLOW,
+            "That identifier already belongs to another account here, so this record was imported under a new "
+            "one. Every reference to it was updated to match.",
+            collection=collection,
+            uuid=source_uuid,
+        )
+        return PlannedRecord(
+            action=Action.CREATE, source_uuid=source_uuid, uuid=self._minted.mint(collection, source_uuid)
+        )
 
     def _linked(
         self, collection: str, source_uuid: uuid_pkg.UUID, existing: dict[uuid_pkg.UUID, _ExistingRow]
     ) -> PlannedRecord | None:
-        """The caller's live row under this uuid, as a link - or `None` for every other branch.
+        """The caller's row under this uuid, as a link - or `None` for every other branch.
 
         Every planner asks this before it asks anything of the record's values. A link writes
         nothing, so a member this app would need to *create* the record is not needed, and
@@ -1077,7 +1070,7 @@ class _Planner:
         every reference to it.
         """
         row = existing.get(source_uuid)
-        if row is None or row.user_id != self._user_id or row.is_deleted:
+        if row is None or row.user_id != self._user_id:
             return None
         self._note(
             ImportNoteCode.RECORD_LINKED,
@@ -2603,34 +2596,18 @@ class _Planner:
         self._tag_index = {tag_key(row.name): row.id for row in tags}
 
     async def _plan_dives(self) -> None:
-        existing = await self._rows_by_uuid(Dive, [dive.uuid for dive in self._document.dives])
-        existing.update(await self._through_merges(existing))
+        existing = await self._dive_rows_by_uuid([dive.uuid for dive in self._document.dives])
         await self._stored_digests()
         for dive in self._document.dives:
             self._claim_document_uuid("dives", dive)
             self._records["dives"][dive.uuid] = await self._plan_dive(dive, existing)
-
-    async def _through_merges(self, existing: dict[uuid_pkg.UUID, _ExistingRow]) -> dict[uuid_pkg.UUID, _ExistingRow]:
-        """The caller's deleted dives that were merged into a dive they still have, each as that
-        dive: a merge is not a deletion, and a uuid resolves through it to the dive it joined."""
-        deleted = [uuid for uuid, row in existing.items() if row.user_id == self._user_id and row.is_deleted]
-        if not deleted:
-            return {}
-        merged = {
-            uuid: _ExistingRow(id=target.id, user_id=self._user_id, is_deleted=False)
-            for uuid, target in (await resolve_merges(self._db, user_id=self._user_id, uuids=deleted)).items()
-            if not target.is_deleted
-        }
-        self._merged_away.update(merged)
-        return merged
 
     async def _stored_digests(self) -> None:
         """Which of the digests this file could store the account holds already, and where.
 
         The kept file's own and an archive's members' - asked by digest rather than read for
         the whole account, because an import of many files asks once per file, against a
-        logbook each earlier file has just grown. Bytes only a deleted dive holds are not the
-        account's to an import: a record that brings them stores them, by moving that row.
+        logbook each earlier file has just grown.
         """
         wanted = [] if self._loaded.kept is None else [self._loaded.kept.sha256]
         if self._loaded.is_archive:
@@ -2651,7 +2628,6 @@ class _Planner:
                     DiveRecording.ordinal,
                     Dive.id.label("dive_id"),
                     Dive.uuid.label("dive_uuid"),
-                    Dive.is_deleted,
                 )
                 .join(DiveRecording, DiveRecording.id == DiveFile.recording_id)
                 .join(Dive, Dive.id == DiveRecording.dive_id)
@@ -2661,9 +2637,6 @@ class _Planner:
                 )
             )
             for row in rows:
-                if row.is_deleted:
-                    self._released_files[row.sha256] = row.id
-                    continue
                 self._claimed_digests[row.sha256] = row.recording_id
                 self._held_on[row.sha256] = _HeldFile(
                     recording_id=row.recording_id, ordinal=row.ordinal, dive_id=row.dive_id, dive_uuid=row.dive_uuid
@@ -3072,7 +3045,7 @@ class _Planner:
         mixtures = self._plan_cylinders(dive)
 
         # **The gates run before a dive is created, and only for a uuid the caller does not
-        # hold live** - nor through a merge, which `_through_merges` reads as live. A `LINK` is
+        # hold** - nor through a merge, which `_dive_rows_by_uuid` reads as held. A `LINK` is
         # a dive they already have - matching it against the logbook would be asking whether a
         # dive is itself. `CREATE` covers the genuinely new dive, the remapped one, one whose
         # identity the file's own bytes gave it and one under the uuid of a dive the caller
@@ -3357,7 +3330,7 @@ class _Planner:
         import creates. A file whose bytes the recording it reaches already holds is a repeat
         and adds nothing, without a note; one whose bytes another recording of the account
         holds is skipped with the note an archive's file gets, since a file belongs to one
-        recording. Bytes only a deleted dive holds are the account's no longer, and are kept.
+        recording.
         """
         kept = self._loaded.kept
         if kept is None:
@@ -3381,7 +3354,6 @@ class _Planner:
             original_filename=kept.filename,
             content_type=content_type_of(kept.format),
             parser_key=kept.format,
-            moves=self._released_files.pop(kept.sha256, None),
         )
 
     def _keep_on_match(self, already: int) -> None:
@@ -3456,7 +3428,6 @@ class _Planner:
         """One dive-computer export behind a recording, when the container carries its bytes.
 
         `on` is the stored recording the document's belongs to, whose own files are no news.
-        Bytes only a deleted dive holds are the account's no longer, and are restored.
 
         **A bare document never creates a file row.** It carries the metadata and none of
         the bytes, and in this repo a file row's existence is the claim that the bytes
@@ -3524,7 +3495,6 @@ class _Planner:
             return None
 
         self._claimed_digests[stored.sha256] = None
-        moves = self._released_files.pop(stored.sha256, None)
         self._files_restored += 1
         # The format the document says read the file, when this build's reader reads it: a
         # backfill can then re-read the restored file, and the content type comes from this
@@ -3555,7 +3525,6 @@ class _Planner:
             parser_key=parser_key if readable else IMPORT_PARSER_KEY,
             descriptor=descriptor if readable else None,
             fallback_start=fallback_start if readable else None,
-            moves=moves,
         )
 
     def _plan_card_file(

@@ -861,7 +861,6 @@ async def send_renewal_reminders(ctx: dict[Any, Any], today: date | None = None)
                 )
                 .join(User, User.id == Certification.user_id)
                 .where(
-                    Certification.is_deleted.is_(False),
                     User.is_deleted.is_(False),
                     User.renewal_reminder_emails.is_(True),
                     Certification.expires_on <= horizon,
@@ -945,13 +944,18 @@ async def send_renewal_reminders(ctx: dict[Any, Any], today: date | None = None)
             try:
                 await send_renewal_reminder_email(bucket["email"], lines)
 
-                # An ORM bulk UPDATE by primary key with no `.where()`, as the digest's mark is -
-                # DECISIONS.md, "The digest's mark is an ORM bulk UPDATE by primary key".
-                if bucket["marks"]:
-                    await db.execute(update(Certification), bucket["marks"])
-                # One statement per policy rather than the bulk form above: a save replaces the
-                # rows, and a bulk UPDATE by primary key raises on one replaced since the read
-                # where this marks nothing - the reminder then repeats once.
+                # One statement per card and per policy rather than the digest's bulk UPDATE by
+                # primary key, which raises on a row gone since the read: a card deleted or a
+                # policy replaced in between is marked nothing, and the diver's others are marked.
+                for mark in bucket["marks"]:
+                    await db.execute(
+                        update(Certification)
+                        .where(Certification.id == mark["id"])
+                        .values(
+                            expiry_notified_stage=mark["expiry_notified_stage"],
+                            expiry_notified_for=mark["expiry_notified_for"],
+                        )
+                    )
                 for policy_id, stage_value, expires_on in bucket["policies"]:
                     await db.execute(
                         update(CheckinInsurancePolicy)
@@ -1003,7 +1007,6 @@ async def send_year_in_review(ctx: dict[Any, Any], today: date | None = None) ->
         select(Dive.id)
         .where(
             Dive.user_id == User.id,
-            Dive.is_deleted.is_(False),
             Dive.start_time >= window_start,
             Dive.start_time < window_end,
         )

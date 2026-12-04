@@ -34,6 +34,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ...core.db.database import hold_row
 from ...core.utils.datetime_offset import combine_dive_start_time, split_dive_start_time
 from ...models.dive import Dive
 from ...models.dive_recording import DiveRecording
@@ -79,7 +80,7 @@ from .notes import (
 from .planner import COLLECTIONS, Action, ImportPlan, MintedUuids, plan_import, portrait_change
 from .reader import LoadedBatch, LoadedImport
 from .staging import StagedFiles
-from .writer import WrittenImport, write_import
+from .writer import ImportDiveGoneError, WrittenImport, write_import
 
 # A document dive, as the batch member it came from and the uuid that document gives it: two
 # files' documents can give one uuid to two dives, and a stored dive's uuid can be neither.
@@ -620,6 +621,12 @@ async def import_batch(
                 held=staged.held,
                 minted=file_minted,
             )
+            # Held before they are read or written beneath: a dive deleted since the plan read it
+            # fails the apply whole, and the next apply plans without it.
+            held = {match.dive_id for match in plan.recording_matches} - written_dives if apply else set()
+            for dive_id in sorted(held):
+                if not await hold_row(db, Dive, dive_id):
+                    raise ImportDiveGoneError
             for match in plan.recording_matches:
                 if match.dive_id not in written_dives:
                     await details.note_before(match.dive_uuid)

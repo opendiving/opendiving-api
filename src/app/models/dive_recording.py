@@ -37,12 +37,8 @@ class DiveRecording(Base, PublicUUIDMixin, TimestampMixin):
     into a query that wants nothing else from it. `dive_file` denormalizes the same column
     for the same shape of reason.
 
-    No `SoftDeleteMixin`, matching `dive_file` and `dive_profile` below it: a soft-deleted
-    recording would hold its files' bytes on the volume with nothing able to read them.
-    Deletion is `services/dive_recordings.py`'s, because no dive route reaches the FK's
-    `ON DELETE CASCADE` - dive deletion is application-level (`is_deleted`), and a dive row
-    goes only with its account, in the purge. The same trap `delete_files_for_dive` exists to
-    work around.
+    Deletion is `services/dive_recordings.py`'s, or the cascade's when the dive goes; either
+    way the stored files' keys are read first, since no cascade unlinks a stored object.
 
     **One row deletion is deliberately elsewhere**, and it is the exception that says what
     `delete_recording` is for: `services/dive_merge.py` folds a computer's records of one dive

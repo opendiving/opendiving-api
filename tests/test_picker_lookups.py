@@ -508,7 +508,10 @@ class TestTheLookup:
         resource.use(db, _dive(db, diver, _bound(1)), items["a"])
         resource.use(db, _dive(db, diver, _bound(3)), items["b"])
         resource.use(db, _dive(db, diver, _bound(5)), items["c"])
-        resource.use(db, _dive(db, diver, _bound(9), is_deleted=True), items["old_unused"])
+        deleted = _dive(db, diver, _bound(9))
+        resource.use(db, deleted, items["old_unused"])
+        db.execute(delete(Dive).where(Dive.id == deleted.id))
+        db.commit()
         resource.use(db, _dive(db, other_diver, _bound(9)), items["new_unused"])
 
         def order(rows: list[dict[str, Any]]) -> list[str]:

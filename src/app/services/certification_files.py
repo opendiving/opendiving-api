@@ -23,8 +23,9 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from uuid6 import uuid7
 
-from ..core.db.database import release_read_transaction
+from ..core.db.database import hold_row, release_read_transaction
 from ..core.utils.uploads import read_upload_within_limit, safe_filename
+from ..models.certification import Certification
 from ..models.certification_file import CertificationFile
 from ..schemas.certification import CertificationFileInfo, CertificationSide
 from . import blob_store
@@ -61,6 +62,10 @@ _HEIF_BRANDS = (b"heic", b"heix", b"hevc", b"heim", b"heis", b"mif1", b"msf1")
 
 class UnsupportedCardFileError(Exception):
     """The uploaded bytes are not one of the accepted card formats."""
+
+
+class CertificationGoneError(Exception):
+    """The certification was deleted while the request was in flight."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,6 +185,13 @@ async def store_certification_file(
     # precondition is the caller's to check.
     await release_read_transaction(db)
     await blob_store.put(key, data)
+    # After the write, which no transaction is open across, and before the row: a certification
+    # deleted since the route resolved it takes the bytes just written with it here, since no row
+    # will.
+    if not await hold_row(db, Certification, certification_id):
+        await db.rollback()
+        await blob_store.delete(key)
+        raise CertificationGoneError
 
     # Just the parts a replacement changes. Everything identifying the row -
     # `certification_id`, `side`, `uuid`, `created_at` - is set on insert only, so
@@ -290,9 +302,7 @@ async def delete_certification_file(
 
     Row first, file after the commit - the mirror of the write ordering in
     `store_certification_file`, and for the same reason. `commit=False` callers get the
-    unlink riding *their* transaction: `erase_certification` removes the card files and
-    soft-deletes the certification together, and a rollback there must leave the files
-    where they are.
+    unlink riding *their* transaction, and a rollback there leaves the file where it is.
     """
     keys = list(
         (
@@ -315,32 +325,21 @@ async def delete_certification_file(
     return True
 
 
-async def delete_files_for_certification(db: AsyncSession, *, certification_id: int, commit: bool = True) -> None:
-    """Hard-delete every card file belonging to a certification.
+async def delete_certification(db: AsyncSession, *, certification_id: int) -> None:
+    """Delete a certification's row, and once that commits the card files it held. Does not commit.
 
-    Called when the certification itself is deleted. The FK's `ON DELETE CASCADE` can't
-    do this for us: deletion here is application-level (`is_deleted`), so the route issues
-    no `DELETE FROM certification` and the cascade fires only in the account purge - the
-    same reasoning as `delete_files_for_dive` in `services/dive_files.py`. `gear_item` needs
-    no copy of this: it is hard-deleted, so its cascades fire on their own.
-
-    Note the gap this does *not* close: a hard delete of a `Certification` from the admin
-    panel fires the FK's cascade with no service layer in the way, so the rows go and the
-    files stay. They are unreferenced files at that point, which is exactly what
-    `src/scripts/sweep_orphaned_files.py` reclaims.
+    The cascade takes the card-file rows and unlinks no stored object, so the keys are read before
+    the row goes.
     """
     keys = list(
         (
             await db.execute(
-                delete(CertificationFile)
-                .where(CertificationFile.certification_id == certification_id)
-                .returning(CertificationFile.storage_key)
+                select(CertificationFile.storage_key).where(CertificationFile.certification_id == certification_id)
             )
         ).scalars()
     )
+    await db.execute(delete(Certification).where(Certification.id == certification_id))
     blob_store.delete_after_commit(db, keys)
-    if commit:
-        await db.commit()
 
 
 async def get_file_infos_for_certifications(

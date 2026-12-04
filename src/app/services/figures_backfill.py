@@ -169,7 +169,7 @@ async def backfill_dive_figures(
         )
         .join(DiveRecording, (DiveRecording.dive_id == Dive.id) & (DiveRecording.ordinal == 0))
         .join(DiveProfile, DiveProfile.recording_id == DiveRecording.id)
-        .where(Dive.is_deleted.is_(False), DiveProfile.max_depth_cm.is_not(None))
+        .where(DiveProfile.max_depth_cm.is_not(None))
         .order_by(Dive.id)
     )
     if user_id is not None:

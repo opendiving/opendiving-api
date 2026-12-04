@@ -26,7 +26,7 @@ def _uses(item: InstrumentedAttribute[Any], *, user_id: int, bound: datetime | N
     host = item.class_
     if host is not Dive:
         statement = statement.select_from(host).join(Dive, Dive.id == host.dive_id)
-    statement = statement.where(Dive.user_id == user_id, Dive.is_deleted.is_(False), item.is_not(None))
+    statement = statement.where(Dive.user_id == user_id, item.is_not(None))
     if bound is not None:
         statement = statement.where(Dive.start_time <= bound)
     return statement

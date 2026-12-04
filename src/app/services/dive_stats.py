@@ -41,14 +41,14 @@ async def recalculate_dive_stats(db: AsyncSession, user_id: int, commit: bool = 
             func.count(),
             func.max(Dive.max_depth),
             func.coalesce(func.sum(Dive.submerged_time), 0),
-        ).where(Dive.user_id == user_id, Dive.is_deleted.is_(False))
+        ).where(Dive.user_id == user_id)
     )
     total_dives, max_depth, total_submerged_time = result.one()
 
     species_seen = await db.scalar(
         select(func.count(func.distinct(DiveSpecies.species_id)))
         .join(Dive, Dive.id == DiveSpecies.dive_id)
-        .where(Dive.user_id == user_id, Dive.is_deleted.is_(False))
+        .where(Dive.user_id == user_id)
     )
 
     stats_result = await db.execute(select(UserDiveStats).where(UserDiveStats.user_id == user_id))
@@ -102,14 +102,14 @@ async def sites_and_dive_days(db: AsyncSession, user_id: int) -> SitesAndDiveDay
     dive_site_count = await db.scalar(
         select(func.count(func.distinct(DiveDiveSite.dive_site_id)))
         .join(Dive, Dive.id == DiveDiveSite.dive_id)
-        .where(Dive.user_id == user_id, Dive.is_deleted.is_(False))
+        .where(Dive.user_id == user_id)
     )
 
     async def day_of_the(*order: Any) -> date | None:
         row = (
             await db.execute(
                 select(Dive.start_time, Dive.utc_offset_minutes)
-                .where(Dive.user_id == user_id, Dive.is_deleted.is_(False))
+                .where(Dive.user_id == user_id)
                 .order_by(*order)
                 .limit(1)
             )

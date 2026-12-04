@@ -125,8 +125,7 @@ class GearServiceSchedule(Base, PublicUUIDMixin, TimestampMixin):
             # It has to stay *unpartitioned* for a second reason now: it is the only index
             # on `gear_item_id`, which is an `ON DELETE CASCADE` target, and a referential
             # -integrity lookup carries no `WHERE` of its own, so a partial index cannot
-            # serve it. See `gear_service_record`, which needs two plain indexes of its own
-            # for exactly that reason.
+            # serve it.
             Index(
                 "ux_gear_service_schedule_item_kind_label",
                 "gear_item_id",
