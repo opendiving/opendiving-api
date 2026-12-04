@@ -552,19 +552,37 @@ class TestIdempotence:
         assert notes == [ImportNoteCode.RECORD_LINKED]
 
     @pytest.mark.asyncio
-    async def test_a_cross_account_import_run_twice_duplicates_and_the_review_says_so(
+    async def test_a_cross_account_import_run_twice_creates_nothing_the_second_time(
         self, seeded: Any, db: Session, async_db: AsyncSession
     ) -> None:
-        """The branch where idempotence is impossible by construction, pinned so that the
-        honest guard - a review that reports the full creation set again - cannot quietly
-        become a wrong claim."""
+        """Another account's identifiers mean nothing here, so the first import gives every
+        record a new one - and the second finds each by what it says: the dive by its time, the
+        card, the course and the service record by their descriptions, the rest by name."""
         _, document = seeded
         destination = create_user(db)
         await _apply(async_db, destination.id, document)
 
-        second = await _review(async_db, destination.id, document)
+        second = await _apply(async_db, destination.id, document)
 
-        assert _counts(second)["dives"] == (1, 0, 0, 0)
+        assert {collection: created for collection, (created, _, _, _) in _counts(second).items()} == dict.fromkeys(
+            _counts(second), 0
+        )
+        for model in (Dive, Certification, Course, GearServiceRecord):
+            assert len((await async_db.execute(select(model.id).where(model.user_id == destination.id))).all()) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_record_under_a_new_identifier_is_told_nothing_of_whose_the_old_one_was(
+        self, seeded: Any, db: Session, async_db: AsyncSession
+    ) -> None:
+        _, document = seeded
+
+        plan = await _review(async_db, create_user(db).id, document)
+
+        said = {note.message for note in plan.notes if note.code is ImportNoteCode.RECORD_REMAPPED_REFERENCES_FOLLOW}
+        assert said == {
+            "This record was imported under a new identifier, and every reference to it was updated to match."
+        }
+        assert not any("account" in message.lower() for message in said)
 
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -6174,18 +6192,14 @@ class TestTheImportGates:
         assert [(oxygen, names.get(vessel)) for oxygen, vessel in rows] == [(32.0, "Back 12"), (50.0, "Deco 7")]
 
     @pytest.mark.asyncio
-    async def test_a_fill_onto_a_secondary_recording_writes_nothing_of_the_dives(
+    async def test_a_fill_onto_a_secondary_recording_fills_the_dive_too(
         self, db: Session, async_db: AsyncSession
     ) -> None:
-        """**A second reading that brings no file writes the dive through the primary alone.**
-
-        A technical diver wearing two computers logs the dive from the Shearwater and then
+        """A technical diver wearing two computers logs the dive from the Shearwater and then
         imports the Suunto's export as a document: a second reading of the *secondary*
         recording, which fills that recording's blanks like any other. Its readouts are that
-        machine's own. It gives the dive no fix. And its cylinders fill
-        nothing here, though a recording past the first does fill them when it is created or
-        gains bytes: nothing tells this reading apart from a logbook re-imported over a value
-        the diver cleared, so the refill it risks is confined to the primary.
+        machine's own, and what it says of the dive fills what the dive left empty as a reading
+        of the primary would.
         """
         user, dive = self._seed(db, device_brand="Shearwater", device_serial="D9772626")
         secondary = create_dive_recording(db, user, dive, ordinal=1)
@@ -6222,7 +6236,7 @@ class TestTheImportGates:
         ).scalar_one()
         assert primary is None
         cylinder = (await async_db.execute(select(DiveMixture).where(DiveMixture.dive_id == dive.id))).scalar_one()
-        assert cylinder.oxygen is None
+        assert (cylinder.oxygen, cylinder.start_pressure) == (33.0, 207.34)
 
     @pytest.mark.asyncio
     async def test_a_second_computer_is_attached_rather_than_logged_again(

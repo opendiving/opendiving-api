@@ -894,7 +894,8 @@ class TestTheFilesKept:
     @pytest.mark.asyncio
     async def test_a_file_a_dive_holds_names_that_dive(self, volume: Any, async_db: AsyncSession, db: Session) -> None:
         """One set of bytes is one row of one recording, so a copy the gates do not place on
-        that recording is that recording's, and makes no second dive."""
+        that recording is that recording's, and makes no second dive. What the file says of the
+        dive fills what the dive left empty, and nothing it holds."""
         diver = create_user(db)
         holder = create_dive(db, diver)
         await _attach(async_db, diver, holder, OCEAN_FIT, "dive.fit")
@@ -911,7 +912,9 @@ class TestTheFilesKept:
         assert await _count(async_db, DiveFile, diver) == 1
         assert report.members[0].not_kept is ImportMemberNotKept.ALREADY_STORED
         assert ImportNoteCode.FILE_SKIPPED not in _codes(report)
-        assert [(row.outcome, row.uuid) for row in report.dives] == [(ImportDiveOutcome.UNCHANGED, holder.uuid)]
+        [row] = report.dives
+        assert (row.outcome, row.uuid) == (ImportDiveOutcome.MODIFIED, holder.uuid)
+        assert row.changes and all(change["before"] is None for change in row.changes)
         assert await _dive_ids(async_db, diver) == [holder.id]
 
     @pytest.mark.asyncio
@@ -922,11 +925,16 @@ class TestTheFilesKept:
         await _on_the_form(async_db, db, diver, [("dive.fit", OCEAN_FIT)])
 
         report = await _import(async_db, diver, [("dive.fit", OCEAN_FIT)])
+        again = await _import(async_db, diver, [("dive.fit", OCEAN_FIT)])
 
         assert await _count(async_db, DiveFile, diver) == 1
         assert report.members[0].not_kept is ImportMemberNotKept.ALREADY_STORED
         assert ImportNoteCode.FILE_SKIPPED not in _codes(report)
+        # The first import fills what the form left empty; the second finds nothing left to fill.
         [row] = report.dives
+        assert (row.outcome, row.reason) == (ImportDiveOutcome.MODIFIED, None)
+        assert all(change["before"] is None for change in row.changes)
+        [row] = again.dives
         assert (row.outcome, row.reason) == (ImportDiveOutcome.UNCHANGED, None)
 
 
@@ -1760,7 +1768,8 @@ class TestOneArchive:
         self, volume: Any, async_db: AsyncSession, db: Session
     ) -> None:
         """The archive's own files meet the account's the same way a kept file does: the
-        digest is asked after, and a recording whose file the account holds is that dive's."""
+        digest is asked after, and a recording whose file the account holds is that dive's,
+        which takes what it left empty."""
         from datetime import UTC, datetime
 
         from src.app.services.export import load_export_bundle
@@ -1787,7 +1796,8 @@ class TestOneArchive:
         assert await _count(async_db, DiveFile, destination) == 1
         assert report.files.skipped == 1
         assert ImportNoteCode.FILE_SKIPPED not in _codes(report)
-        assert [(row.outcome, row.uuid) for row in report.dives] == [(ImportDiveOutcome.UNCHANGED, holder.uuid)]
+        [row] = report.dives
+        assert row.uuid == holder.uuid and all(change["before"] is None for change in row.changes)
         assert await _dive_ids(async_db, destination) == [holder.id]
 
 
@@ -2024,7 +2034,8 @@ class TestAFillNeverOverwrites:
 
 class TestAClearedValueStaysCleared:
     """The fill runs at an arrival and at nothing else, so a member the diver cleared after it
-    stays cleared through everything that re-reads bytes the dive already holds."""
+    stays cleared through everything that re-reads bytes the dive already holds - but for an
+    import, under which a dive takes from what it matches whatever it leaves empty."""
 
     FILES = TestASecondComputersCylinderValuesFillTheDive.FILES
 
@@ -2053,8 +2064,6 @@ class TestAClearedValueStaysCleared:
             await _attach(db, diver, dive, OCEAN_JSON, "dive.json")
         elif action == "the FIT again":
             await _attach(db, diver, dive, OCEAN_FIT, "dive.fit")
-        elif action == "the same files imported again":
-            await _import(db, diver, cls.FILES)
         elif action == "a file deleted":
             await delete_dive_file(db, file_id=await cls._file_id(db, dive, "fit"))
         elif action == "a recording deleted":
@@ -2079,7 +2088,6 @@ class TestAClearedValueStaysCleared:
         [
             "the JSON again",
             "the FIT again",
-            "the same files imported again",
             "a file deleted",
             "a recording deleted",
             "a recording promoted",
@@ -2106,6 +2114,26 @@ class TestAClearedValueStaysCleared:
 
         cylinder = await _first_cylinder(async_db, dive_id)
         assert (cylinder.oxygen, cylinder.start_pressure, cylinder.end_pressure) == (33.0, None, None)
+
+    @pytest.mark.asyncio
+    async def test_the_same_files_imported_again_fill_it_again(
+        self, volume: Any, async_db: AsyncSession, db: Session
+    ) -> None:
+        """The cost of a matched dive taking what it leaves empty: an import cannot tell a value
+        the diver cleared from one never recorded."""
+        diver = create_user(db)
+        await _import(async_db, diver, self.FILES)
+        [dive_id] = await _dive_ids(async_db, diver)
+        filled = await _first_cylinder(async_db, dive_id)
+        await async_db.execute(
+            update(DiveMixture).where(DiveMixture.id == filled.id).values(start_pressure=None, end_pressure=None)
+        )
+        await async_db.commit()
+
+        await _import(async_db, diver, self.FILES)
+
+        cylinder = await _first_cylinder(async_db, dive_id)
+        assert (cylinder.start_pressure, cylinder.end_pressure) == (207.34, 44.03)
 
 
 def _logged(db: Session, user: User, number: int, start: datetime) -> Dive:

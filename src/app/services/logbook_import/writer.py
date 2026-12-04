@@ -60,9 +60,16 @@ from ...models.certification_file import CertificationFile
 from ...models.contact import Contact
 from ...models.course import Course
 from ...models.dive import Dive
+from ...models.dive_conditions import DiveConditions
+from ...models.dive_dive_site import DiveDiveSite
 from ...models.dive_file import DiveFile
+from ...models.dive_gear_item import DiveGearItem
+from ...models.dive_mixture import DiveMixture
+from ...models.dive_person import DivePerson
 from ...models.dive_recording import DiveRecording
 from ...models.dive_site import DiveSite
+from ...models.dive_species import DiveSpecies
+from ...models.dive_tag import DiveTag
 from ...models.gear_item import GearItem
 from ...models.gear_service_record import GearServiceRecord
 from ...models.gear_service_schedule import GearServiceSchedule
@@ -75,7 +82,7 @@ from ...schemas.certification import CertificationSide
 from ...schemas.checkin_details import CheckinDetailsUpdate
 from ...schemas.dive import DiveMode, Salinity
 from ...schemas.dive_mixture import DiveMixtureCreate
-from ...schemas.logbook_import import ImportMemberNotKept, ImportNote, ImportNoteCode
+from ...schemas.logbook_import import ImportNote, ImportNoteCode
 from ...schemas.parsed_dive import DiveMixtureSchema, ParsedDecoModel, ParsedDevice
 from ..certification_files import KEY_KIND as CERTIFICATION_KEY_KIND
 from ..certification_files import (
@@ -84,6 +91,7 @@ from ..certification_files import (
     strip_card_image,
 )
 from ..dive_computers import show_first_by_default
+from ..dive_conditions import FILLABLE as FILLABLE_CONDITIONS
 from ..dive_conditions import restore_conditions
 from ..dive_files import KEY_KIND as DIVE_FILE_KEY_KIND
 from ..dive_files import (
@@ -128,6 +136,7 @@ from ..user_pictures import write_imported_portrait
 from .planner import (
     Action,
     ImportPlan,
+    PlannedDiveFill,
     PlannedFile,
     PlannedPersonReference,
     PlannedProfile,
@@ -214,6 +223,10 @@ class _Writer:
         self._reconstruct_record_ids: list[int] = []
         # Tag name -> row id, for every name the plan's dives and tag list carry.
         self._tag_ids: dict[str, int] = {}
+        # Each (document dive, stored dive) whose cylinders a recording's own write already paired
+        # with the dive's: an attach maps them onto the dive's labels, and a fill that brings its
+        # file re-derives them. The dive fill leaves those cylinders to it.
+        self._paired: set[tuple[uuid_pkg.UUID, int]] = set()
 
     # ------------------------------------------------------------------ helpers
 
@@ -384,6 +397,7 @@ class _Writer:
         # After the dives, deliberately: no match names a dive of this file's own, and
         # writing them last keeps that true of the order as well as of the plan.
         await self._write_recording_matches()
+        await self._write_dive_fills()
         await self._recalculate()
 
     async def _write_check_in(self) -> None:
@@ -430,12 +444,12 @@ class _Writer:
             return None
         return reference.row_id or self._id("people", reference.source_uuid)
 
-    def _people(self, record: PlannedRecord) -> list[StoredReference]:
+    def _people(self, children: dict[str, Any]) -> list[StoredReference]:
         """A host's people as the join tables store them, the ones that resolved to no row
         left out."""
         return [
             (person_id, reference.role)
-            for reference in record.children.get("people") or []
+            for reference in children.get("people") or []
             if (person_id := self._person_id(reference)) is not None
         ]
 
@@ -460,13 +474,13 @@ class _Writer:
                         for row in parts
                     ],
                 )
-            await replace_people_for_trip(self._db, trip_id, self._people(record), commit=False)
+            await replace_people_for_trip(self._db, trip_id, self._people(record.children), commit=False)
 
     async def _write_courses(self) -> None:
         for record in self._plan.writable("courses"):
             record.values["contact_id"] = self._contact_id(record)
             course_id = await self._write_row("courses", Course, record)
-            await replace_people_for_course(self._db, course_id, self._people(record), commit=False)
+            await replace_people_for_course(self._db, course_id, self._people(record.children), commit=False)
 
     async def _write_sites(self) -> None:
         for record in self._plan.writable("sites"):
@@ -579,8 +593,13 @@ class _Writer:
         """Every tag the sites, the dives and the tag list name, the ones the caller has
         matched by the unique index's own fold and the rest created."""
         names = [*self._plan.tags]
-        for record in (*self._plan.writable("sites"), *self._plan.commons_to_save(), *self._plan.writable("dives")):
-            names.extend(record.children.get("tags") or [])
+        for children in (
+            *(record.children for record in self._plan.writable("sites")),
+            *(record.children for record in self._plan.commons_to_save()),
+            *(record.children for record in self._plan.writable("dives")),
+            *(fill.children for fill in self._plan.dive_fills),
+        ):
+            names.extend(children.get("tags") or [])
         self._tag_ids = await tag_ids_by_name(self._db, user_id=self._user_id, names=list(dict.fromkeys(names)))
 
     async def _write_dives(self) -> None:
@@ -613,7 +632,7 @@ class _Writer:
             await replace_species_for_dive(
                 db=self._db, dive_id=dive_id, sightings=record.children.get("sightings") or [], commit=False
             )
-            await replace_people_for_dive(self._db, dive_id, self._people(record), commit=False)
+            await replace_people_for_dive(self._db, dive_id, self._people(record.children), commit=False)
             await replace_tags_for_dive(
                 self._db, dive_id, [self._tag_ids[name] for name in record.children.get("tags") or []], commit=False
             )
@@ -835,18 +854,15 @@ class _Writer:
 
         A **fill** writes no recording row. It fills the stored recording's blanks - its
         device columns, its settings, its readouts, its start, the two figures the gates
-        compare - and, where that recording had no samples at all, its profile. The stored
-        dive's own blanks fill too: its positions from the primary recording alone and only
-        while it holds no file read for them (`fill_tech_scalars`), and the blank members of its
-        cylinders from the rows the labelling pairs - through the primary
-        alone where the fill brings no file. Nothing the diver can edit is ever overwritten,
-        which is the whole rule: the diver may have corrected any of it, and a fill that won an
-        argument with an edit would be the silent loss this repository already refuses on the
-        backfill path. Samples are not such a value, and richer ones replace the recording's
-        profile and the gate figures read off it (`PlannedRecordingMatch.replaces_profile`). A
-        fill that brings the imported file itself is the one exception, and it is the form's:
-        the recording is derived from its files, a second file of one recording filling and
-        never overwriting, and the dive's cylinders filling on any ordinal.
+        compare - and, where that recording had no samples at all, its profile. Nothing the
+        diver can edit is ever overwritten, which is the whole rule: the diver may have
+        corrected any of it, and a fill that won an argument with an edit would be the silent
+        loss this repository already refuses on the backfill path. Samples are not such a
+        value, and richer ones replace the recording's profile and the gate figures read off it
+        (`PlannedRecordingMatch.replaces_profile`). A fill that brings the imported file itself
+        is the one exception, and it is the form's: the recording is derived from its files, a
+        second file of one recording filling and never overwriting, the dive's cylinders among
+        them. What the document says of the dive is `_write_dive_fills`'.
 
         An **attach** appends a recording to that dive, after its last. It touches none of
         the dive's own figures - those are the primary recording's - and it maps its
@@ -903,6 +919,7 @@ class _Writer:
                 stored_mixtures,
                 fill=True,
             )
+            self._paired.add((match.source_uuid, match.dive_id))
             if planned.profile is not None:
                 remapped = apply_gas_mapping(planned.profile.profile, mapping)
                 if remapped is not None:
@@ -915,6 +932,8 @@ class _Writer:
                     commit=False,
                     gear_item_ids=await vessel_ids_for_dive(self._db, cylinders, dive_id=match.dive_id),
                 )
+        if planned.kept is not None:
+            self._paired.add((match.source_uuid, match.dive_id))
         record = PlannedRecord(action=Action.CREATE, source_uuid=match.source_uuid, uuid=match.source_uuid)
         recording_id = await self._write_recording(record, match.dive_id, planned, ordinal=ordinal)
         return await self._files_on(recording_id), recording_id
@@ -1035,10 +1054,11 @@ class _Writer:
             origin=origin,
             change=RecordingChange.JOINED,
         ):
+            self._paired.add((match.source_uuid, match.dive_id))
             return len(digests) + 1
 
-        # The recording's own readouts, on every recording and above the primary-only line
-        # below: they are this device's figures, whichever position it holds on the dive.
+        # The recording's own readouts: they are this device's figures, whichever position it
+        # holds on the dive.
         await fill_readouts(self._db, recording_id=match.recording_id, readouts=planned.readouts)
         # The gate figures are the samples', so samples replacing the stored ones rewrite them;
         # otherwise they fill as every other column of the recording does.
@@ -1065,33 +1085,96 @@ class _Writer:
                 duration=planned.profile.duration,
             )
 
-        # **Everything below this line is the dive's rather than the recording's, and a second
-        # reading that brings no file writes it through the primary recording alone.** Its cylinders
-        # fill the dive's blanks only here because nothing tells this reading apart from a logbook
-        # re-imported over a value the diver cleared: a recording past the first fills when it is
-        # created and when it gains bytes the arrival reads, and nowhere else.
-        if match.ordinal != 0:
-            return len(digests)
-
-        # `dive_values` is `PlannedRecord.values`, which is already keyed by column name -
-        # the same dict the dive insert would have taken - so `TECH_SCALAR_FIELDS` indexes it
-        # directly: the entry and exit fixes. A member the document did not carry is `None`
-        # and `fill_tech_scalars` skips it; one it did carry lands only where the dive has none
-        # and holds no file read for its fixes - a dive with such files takes them from those.
-        await fill_tech_scalars(
-            self._db,
-            dive_id=match.dive_id,
-            scalars={name: match.dive_values.get(name) for name in TECH_SCALAR_FIELDS},
-        )
-        # Bytes the account already stores are a repeat, as a repeat upload is on the form,
-        # and a repeat fills no cylinder: it would put back a value the diver cleared. Not
-        # `merge_mixture_fields` either - that is the backfill's question (may these values be
-        # written *over* these rows?), and it would overwrite the ppO2 limit and the role.
-        if self._plan.not_kept is not ImportMemberNotKept.ALREADY_STORED:
-            await fill_dive_mixtures(
-                self._db, dive_id=match.dive_id, parsed=[DiveMixtureSchema(**row) for row in match.mixtures]
-            )
         return len(digests)
+
+    async def _write_dive_fills(self) -> None:
+        """Land what each matched document dive says of itself on the stored dive it reached.
+
+        **The stored dive takes each member it leaves empty, and keeps every one it holds** - a
+        NULL, a blank text, a list with no entry and a reference not set being empty. Nothing is
+        overwritten or removed, and the dive's own start, dive time and number are never a
+        fill's. A list is taken whole or not at all: a dive with two sites of the diver's
+        choosing gains no third from a document. The cost, accepted, is that a value the diver
+        cleared fills again when the same document is imported again, on whichever of the dive's
+        recordings the match reached.
+
+        The fixes go through `fill_tech_scalars`, which writes none to a dive holding a file read
+        for them; the cylinders, where the dive has none, are the document's list, and otherwise
+        fill the blanks of the rows they pair with (`fill_dive_mixtures`) - unless a recording of
+        the same document dive already paired them with the dive's own. An average depth that
+        would sit below the dive's maximum is not taken, nor a maximum above its average.
+        """
+        for fill in self._plan.dive_fills:
+            await self._fill_dive(fill)
+
+    async def _fill_dive(self, fill: PlannedDiveFill) -> None:
+        dive_id = fill.dive_id
+        stored = (await self._db.execute(select(Dive).where(Dive.id == dive_id))).scalar_one()
+        values = {
+            name: value
+            for name, value in fill.values.items()
+            if name not in _NEVER_FILLED
+            and name not in TECH_SCALAR_FIELDS
+            and not _empty(value)
+            and _empty(getattr(stored, name))
+        }
+        references = {
+            "trip_id": self._id("trips", fill.children.get("trip_uuid")),
+            "course_id": self._id("courses", fill.children.get("course_uuid")),
+            "contact_id": self._id("contacts", fill.children.get("contact_uuid")),
+        }
+        values.update(
+            {
+                name: row_id
+                for name, row_id in references.items()
+                if row_id is not None and getattr(stored, name) is None
+            }
+        )
+        deepest, average = values.get("max_depth", stored.max_depth), values.get("avg_depth", stored.avg_depth)
+        if deepest is not None and average is not None and average > deepest:
+            values.pop("avg_depth" if "avg_depth" in values else "max_depth")
+        if values:
+            await self._db.execute(update(Dive).where(Dive.id == dive_id).values(**values))
+        await fill_tech_scalars(
+            self._db, dive_id=dive_id, scalars={name: fill.values.get(name) for name in TECH_SCALAR_FIELDS}
+        )
+
+        children = fill.children
+        if (site_ids := self._ids_for("sites", children.get("site_uuids") or [])) and not await _holds(
+            self._db, DiveDiveSite, dive_id
+        ):
+            await replace_dive_sites_for_dive(db=self._db, dive_id=dive_id, dive_site_ids=site_ids, commit=False)
+        if (gear_ids := self._ids_for("gear", children.get("gear_uuids") or [])) and not await _holds(
+            self._db, DiveGearItem, dive_id
+        ):
+            await replace_gear_items_for_dive(db=self._db, dive_id=dive_id, gear_item_ids=gear_ids, commit=False)
+        if (sightings := children.get("sightings") or []) and not await _holds(self._db, DiveSpecies, dive_id):
+            await replace_species_for_dive(db=self._db, dive_id=dive_id, sightings=sightings, commit=False)
+        if (people := self._people(children)) and not await _holds(self._db, DivePerson, dive_id):
+            await replace_people_for_dive(self._db, dive_id, people, commit=False)
+        if (tags := children.get("tags") or []) and not await _holds(self._db, DiveTag, dive_id):
+            await replace_tags_for_dive(self._db, dive_id, [self._tag_ids[name] for name in tags], commit=False)
+        rows = children.get("mixtures") or []
+        if rows and (fill.source_uuid, dive_id) not in self._paired:
+            if await _holds(self._db, DiveMixture, dive_id):
+                await fill_dive_mixtures(self._db, dive_id=dive_id, parsed=[DiveMixtureSchema(**row) for row in rows])
+            else:
+                mixtures = [DiveMixtureCreate(**row) for row in rows]
+                await replace_mixtures_for_dive(
+                    db=self._db,
+                    dive_id=dive_id,
+                    mixtures=mixtures,
+                    commit=False,
+                    gear_item_ids=self._vessel_ids(mixtures),
+                )
+        if (conditions := children.get("conditions")) is not None and not await _holds(
+            self._db, DiveConditions, dive_id
+        ):
+            # After the dive's own members, which the record is checked against as they now stand.
+            await self._db.refresh(stored)
+            await restore_conditions(
+                self._db, dive_id, conditions, {name: getattr(stored, name) for name in FILLABLE_CONDITIONS}
+            )
 
     def _stale_schedule(self, schedule_id: int | None) -> None:
         """Mark one schedule as needing its due dates recomputed. Deduped, order kept."""
@@ -1117,6 +1200,31 @@ class _Writer:
         )
         for schedule_id in self._schedule_ids:
             await recalculate_service_schedule(self._db, schedule_id, commit=False)
+
+
+# What a dive fill never writes: who owns the dive, when it was made, its number, and its own
+# start and dive time, which are the dive's whatever another record of it says.
+_NEVER_FILLED = frozenset(
+    {
+        "user_id",
+        "created_at",
+        "dive_number",
+        "start_time",
+        "utc_offset_minutes",
+        "start_date_only",
+        "submerged_time",
+    }
+)
+
+
+def _empty(value: Any) -> bool:
+    """Whether a dive's member holds nothing: a NULL, or a text with nothing but spaces in it."""
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+async def _holds(db: AsyncSession, model: Any, dive_id: int) -> bool:
+    """Whether a dive holds any row of one of its lists."""
+    return (await db.execute(select(model.dive_id).where(model.dive_id == dive_id).limit(1))).first() is not None
 
 
 def _payload_digest(planned: PlannedProfile) -> str:

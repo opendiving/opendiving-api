@@ -76,6 +76,8 @@ PART_TWO = _export(
     start=SECOND_START, duration=2921, max_depth="19.04", samples=_samples(SECOND_PART_SAMPLES, depth_cm=1904)
 )
 A_MINUTE_IN = (datetime.fromisoformat(FIRST_START) + timedelta(seconds=60)).isoformat()
+# A computer none of these dives was recorded by.
+ANOTHER = {"brand": "Shearwater Research, Inc", "model": "Perdix 3", "serial": "D9772626"}
 
 
 def _logbook(*dives: dict[str, Any]) -> bytes:
@@ -294,8 +296,10 @@ class TestTwoComputersMerged:
             async_db, diver, [("logbook.divejson", _logbook({"uuid": str(second.uuid), "started_at": theirs_start}))]
         )
 
-        for report in (by_file, by_uuid):
-            assert [(row.outcome, row.uuid) for row in report.dives] == [(ImportDiveOutcome.UNCHANGED, first.uuid)]
+        # The file fills what the merged dive left empty; its uuid, a link, writes nothing.
+        [row] = by_file.dives
+        assert row.uuid == first.uuid and all(change["before"] is None for change in row.changes)
+        assert [(row.outcome, row.uuid) for row in by_uuid.dives] == [(ImportDiveOutcome.UNCHANGED, first.uuid)]
         assert await _dive_ids(async_db, diver) == [first.id]
 
 
@@ -335,11 +339,13 @@ class TestWhatIsADeletion:
         first, second = await _merged(async_db, db, diver)
         await _delete(async_db, first.uuid)
 
+        # A recording of another computer's, whose length no part's agrees with, so neither its time
+        # nor a gate places a part on the dive it makes, nor it on theirs.
         [by_uuid] = (
             await _import(
                 async_db,
                 diver,
-                [("logbook.divejson", _logbook({"uuid": str(second.uuid), "started_at": SECOND_START}))],
+                [("logbook.divejson", _logbook({"uuid": str(second.uuid), **_reading(SECOND_START, ANOTHER)}))],
             )
         ).dives
         by_files = (await _import(async_db, diver, [("one.json", PART_ONE), ("two.json", PART_TWO)])).dives
@@ -358,11 +364,13 @@ class TestWhatIsADeletion:
         await _attach(async_db, diver, kept, PART_TWO, filename="kept.json")
         await _delete(async_db, duplicate.uuid)
 
+        # Recorded by another computer, for a length the live dive's recording does not share, so
+        # it is a dive of its own by every rule but the uuid's - which is what is asked here.
         [row] = (
             await _import(
                 async_db,
                 diver,
-                [("logbook.divejson", _logbook({"uuid": str(duplicate.uuid), "started_at": FIRST_START}))],
+                [("logbook.divejson", _logbook({"uuid": str(duplicate.uuid), **_reading(FIRST_START, ANOTHER)}))],
             )
         ).dives
 

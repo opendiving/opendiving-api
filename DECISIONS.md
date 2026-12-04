@@ -5860,10 +5860,11 @@ A fifth remap — two records of one collection claiming one uuid — is decided
 `_claim_document_uuid` first and has its own note code; see *The two remaps are two codes, because
 they differ in what happened to other records*.
 
-The remap branch cannot be idempotent: `dive` has no unique constraint, so a second import creates a
-second copy; the review reports the creation set first. The upload's pass keeps what it minted and
-the apply's takes the same uuids, so a dive is written at the uuid the review showed. Rejected: a
-source-uuid provenance column, a schema-wide change for one corner case.
+The remap branch shares no identifier with the copy it made, so a second import of the same document
+finds its records by what they say instead (*An import matches a record by what it says, and no
+table keeps a rule for it*). The note names no other account. The upload's pass keeps what it minted
+and the apply's takes the same uuids, so a dive is written at the uuid the review showed. Rejected:
+a source-uuid provenance column, a schema-wide change for one corner case.
 
 `species` is exempt: it belongs to nobody, and import never creates or claims a catalog row.
 
@@ -5874,8 +5875,8 @@ A document record whose uuid is the caller's soft-deleted row (`Dive`, `Certific
 nothing holds, in the same transaction, and it stays deleted. Bytes only a deleted dive holds, as
 the admin panel's delete leaves them, move onto the recording that brings them. Rejected: skipping
 it, under which a deleted dive is never imported again; giving the uuid up at deletion, which owes a
-revision over every deleted row; a fresh uuid, under which a dive with no recording imported twice
-is two dives.
+revision over every deleted row; a fresh uuid, which drops the identifier the caller's own export
+gave the record.
 
 The dedupe lookup branches on `is_deleted` rather than filtering it: an `is_deleted=False` query
 would call the husk's uuid unclaimed and hit the full `uuid` index.
@@ -5890,7 +5891,8 @@ the caller's existing row and remaps every reference, within one document too:
 `git grep -n "unique=True\|UniqueConstraint\|ux_" -- src/app/models/ src/app/core/db/models.py`;
 join tables declare `UniqueConstraint(...)`, not `Index(..., unique=True)`.
 
-`course` and `certification` have no name rule; a course failed and retaken is the same name twice.
+`course`, `certification` and `gear_service_record` have no unique rule — a course failed and
+retaken is the same name twice — and an import matches them by description instead (next section).
 
 `gear_service_schedule` is keyed on `gear_item_id`, so its dedupe key is the gear row id where the
 caller owns the item and the document's canonical gear uuid where the import creates it;
@@ -5901,6 +5903,20 @@ caller owns the item and the document's canonical gear uuid where the import cre
 `ux_dive_file_user_id_sha256` has no link available (one `dive_file` row names one `recording_id`,
 and `ux_dive_file_storage_key` forbids sharing a key), so it is skip-and-report: the review names
 the missing file.
+
+## An import matches a record by what it says, and no table keeps a rule for it
+
+A record `_resolve` would create, a remapped one included, is the caller's stored record it
+describes: a certification by agency, its own name under `other`, and name; a course by name, agency
+and status; a service record by the stored item, kind and date. Dates, card number and label must
+not be stated differently by both. Of several, the one agreeing on more wins, then the oldest; a
+stored record takes one record of a document. It is a link and writes nothing. A dive nothing else
+places is the stored dive whose time it shares - half the shorter dive time on one clock, or a date
+alone with its dive time and depth - where one of the two holds no recording.
+
+The rules are the import's alone: a renewed card, a course failed then passed and two services in a
+day are real pairs, so no unique index and no form refuses one. Rejected: identifiers unique per
+account, which reaches every read that finds a record by uuid.
 
 ## Where the format is optional and this app is not, the record goes rather than a value being invented
 
@@ -6346,7 +6362,8 @@ skipping its clause; same dive strict — Subsurface's `likely_same` on a differ
 one-sided figures block; same dive loose — the start window alone. Δ is between instants when both
 sides carry an offset, else between wall clocks; rejected: borrowing the account's or dive's offset,
 which DiveJSON §5.2 forbids. Attach applies same-recording within the target dive; import applies
-same-recording then strict, never loose.
+same-recording then strict, never loose; a dive nothing places is asked its time only where one side
+holds no recording.
 
 ## A shared serial settles two files of one dive, except on a merge's recording
 
@@ -6438,21 +6455,19 @@ recording no gate places whose file a live dive holds belongs there too, which f
 before the column. Rejected: marking those by when the loser was deleted, which a duplicate deleted
 by hand also satisfies; a table of former uuids, which no index holds apart from the dives' own.
 
-## `PlannedRecordingMatch` carries an ordinal, because a fill can land on a secondary recording
+## A dive an import matches takes what it leaves empty
 
-`_fill_recording` in the import writer writes two things that belong to the dive, not the matched
-recording, when the second reading brings no file: the entry and exit fixes (`fill_tech_scalars`,
-which writes only to a dive holding no read file) and the blanks of the cylinders
-(`fill_dive_mixtures`). Both go through the primary recording alone: no check can tell a file-less
-second reading from a logbook re-imported over a value the diver cleared, so the refill it risks is
-confined to the primary. A reading that brings its file joins the recording and fills through
-`rederive_recording` on any ordinal. The readouts are the matched recording's own either way.
-
-So `PlannedRecordingMatch` carries `ordinal`: `None` on an `attach`, where no stored recording is
-named and the writer computes the slot with `next_ordinal`, and the file-less branch returns before
-both writes for anything but ordinal 0. Otherwise a Suunto document imported as a second reading of
-a secondary recording writes its positions as the dive's. Required, not defaulted, as
-`PlannedRecordingMatch.mixtures` is: an empty default can leave a whole path unreachable unnoticed.
+A document dive that lands on a stored dive by anything but its identifier - its time, or every
+recording placed by a gate, a merge's record or bytes the account holds - is not created, and the
+stored dive takes each member it leaves empty: a NULL, a blank text, a list with no entry, a
+reference not set (`PlannedDiveFill`). A list is taken whole or not at all; its start, dive time and
+number never change; its fixes fill only while no file is read for them; its cylinders pair as
+`fill_dive_mixtures` pairs them, unless a recording's own write already did; an average below its
+maximum is not taken. Where its recordings reach several dives, the earliest takes it; a dive
+created beside a recording nothing placed fills nothing. Whichever recording a match reached, the
+dive fills. The cost, accepted: a value the diver cleared fills again when the document is imported
+again. Rejected: filling only on a time match, which drops the notes of a dive matched by its
+recording.
 
 ## The profile's provenance is published as a closed enum, not as `parser_key`
 
@@ -7168,11 +7183,12 @@ shared by every recording, and a blank credits no one. Rejected: only the primar
 leaves a second computer's pressures off a dive another file created.
 
 It fills at an arrival only - a recording past the first created, new bytes joining any recording, a
-merge - so a value the diver cleared survives a repeat, a deletion and a backfill. A pair made by
-position from a recording past the first is a guess, and fills only a row recording nothing it
-contradicts, or the last row meeting the last cylinder. Pressures fill as a pair. A recording past
-the first appends no cylinder carrying nothing. A fold's pressures are the exception: see *"Merging
-folds each computer's records and synthesises nothing"*.
+merge - so a value the diver cleared survives a repeat, a deletion and a backfill; an import's match
+is the exception (*A dive an import matches takes what it leaves empty*). A pair made by position
+from a recording past the first is a guess, and fills only a row recording nothing it contradicts,
+or the last row meeting the last cylinder. Pressures fill as a pair. A recording past the first
+appends no cylinder carrying nothing. A fold's pressures are the exception: see *"Merging folds each
+computer's records and synthesises nothing"*.
 
 ## Map tiles are drawn once for the whole instance, and any signed-in account may read one
 

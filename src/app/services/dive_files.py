@@ -1017,13 +1017,13 @@ async def _write_fills(db: AsyncSession, fills: Mapping[int, Mapping[str, float]
 
 
 async def fill_dive_mixtures(db: AsyncSession, *, dive_id: int, parsed: Sequence[DiveMixtureSchema]) -> None:
-    """Fill the dive's rows from a second reading of its primary recording that brings no file.
+    """Fill the dive's rows from a document dive an import matched to it.
 
-    The import writer's, for a match onto ordinal 0 whose document it does not keep as a file.
-    A match that brings its file fills through `rederive_recording` instead. A second reading
-    that brings no file fills nothing of a recording past the first: no check can tell a
-    document's second reading from a logbook re-imported over a value the diver cleared, so
-    the refill it risks is confined to the primary.
+    The import writer's, for a dive that already holds cylinders, whichever of its recordings
+    the match reached. A match that brings its file fills through `rederive_recording` instead,
+    and an attach through `relabel_gas_numbers`. A value the diver cleared fills again when the
+    same document is imported again, which is the cost of a matched dive taking what it leaves
+    empty.
 
     Read-then-write rather than a `COALESCE` per column, unlike `fill_tech_scalars`, because
     the pairing is only visible to Python. There is no race to lose: every caller is inside a

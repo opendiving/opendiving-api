@@ -740,7 +740,14 @@ class TestDiscardingAndTheHistory:
         diver = create_user(db)
         first = await upload_and_apply(async_db, diver, [("one.json", _logbook({}))])
         second = await upload_and_apply(
-            async_db, diver, [("two.json", _logbook({}, {"started_at": "2026-05-02T10:00:00+02:00"}))]
+            async_db,
+            diver,
+            [
+                (
+                    "two.json",
+                    _logbook({"started_at": "2026-05-01T14:00:00+02:00"}, {"started_at": "2026-05-02T10:00:00+02:00"}),
+                )
+            ],
         )
         await upload(async_db, diver, [("three.json", _logbook({"started_at": "2026-05-03T10:00:00+02:00"}))])
 
@@ -1246,14 +1253,17 @@ class TestAppliedAsReviewed:
     async def test_a_dive_the_review_has_no_row_for_names_its_file_in_the_review_s_members(
         self, async_db: AsyncSession, db: Session
     ) -> None:
-        """The stored dive lost its recording since, so the file makes a dive of its own, and the
-        refused file ahead of it holds a place in the review's `members` and none in the apply's
-        batch."""
+        """The stored dive lost its recording and was moved off the file's time since, so the file
+        makes a dive of its own, and the refused file ahead of it holds a place in the review's
+        `members` and none in the apply's batch."""
         diver = create_user(db)
         await upload_and_apply(async_db, diver, [("dive.fit", OCEAN_FIT)])
         review = await upload(async_db, diver, [("a.divejson", b"{not json"), ("dive.json", OCEAN_JSON)])
         await async_db.execute(delete(DiveFile).where(DiveFile.user_id == diver.id))
         await async_db.execute(delete(DiveRecording).where(DiveRecording.user_id == diver.id))
+        await async_db.execute(
+            update(Dive).where(Dive.user_id == diver.id).values(start_time=Dive.start_time + timedelta(days=30))
+        )
         await async_db.commit()
 
         applied = await apply(async_db, diver, review["uuid"])

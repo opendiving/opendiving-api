@@ -40,7 +40,7 @@ import uuid as uuid_pkg
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -135,11 +135,14 @@ from ..dive_profiles import (
 )
 from ..dive_reader import FALLBACK_CONTENT_TYPE, bottom_temperature, content_type_of, reads, two_places
 from ..dive_recordings import (
+    CANDIDATE_WINDOW,
     DeviceIdentity,
     RecordingCandidate,
     RecordingFacts,
     is_same_dive_strict,
     load_candidates,
+    seconds_on_one_clock,
+    signed_delta_seconds,
 )
 from ..libdivecomputer import LIBDIVECOMPUTER, Descriptor, descriptor_from, fallback_start_from
 from ..merged_dives import resolve_merges
@@ -354,8 +357,8 @@ class PlannedRecordingMatch:
     join the recording, unread.
 
     Neither creates a dive. Which is why a document dive whose every recording matched is not
-    created either: there is nothing left of it that is not already in the logbook, and a
-    second dive row would be the duplicate the gates exist to prevent.
+    created either: a second dive row would be the duplicate the gates exist to prevent. What
+    the document says of the dive itself lands on the stored dive as a `PlannedDiveFill`.
     """
 
     kind: Literal["fill", "attach", "belong"]
@@ -364,12 +367,9 @@ class PlannedRecordingMatch:
     source_uuid: uuid_pkg.UUID
     recording_id: int | None
     recording: PlannedRecording
-    # **The matched recording's position on its dive, and it decides what the writer may
-    # touch beyond the recording itself.** A fill that brings no file writes the dive's entry
-    # and exit fixes (where no file of the dive gives them) and fills its cylinders only through
-    # the *primary* recording: nothing tells a second reading without a file from a logbook
-    # re-imported over a value the diver cleared. `None` on an `attach`, where no stored
-    # recording is named and the writer computes the slot.
+    # The matched recording's position on its dive, which the review's notes about the
+    # recording are placed by. `None` on an `attach`, where no stored recording is named and
+    # the writer computes the slot.
     ordinal: int | None
     # **Whether this fill's profile takes the place of the one the recording stores**
     # (`replaces_stored_profile`), decided here so the report and the write cannot disagree:
@@ -378,17 +378,32 @@ class PlannedRecordingMatch:
     # question of the file's own reading; this is that answer as the document's reading of
     # the same file predicts it, for the report. Always `False` on an `attach`.
     replaces_profile: bool
-    # The incoming *dive's* values, carried for a `fill` only: a match that writes no dive
-    # row can still supply readings the existing dive has none of. Ignored on `attach`, where
-    # the recording is a second computer's and the dive's figures are the primary's.
-    dive_values: dict[str, Any] = field(default_factory=dict)
-    # The incoming dive's cylinders, carried on **both** kinds. On a `fill` without the file
-    # they are what `fill_dive_mixtures` writes into the primary's paired rows' blanks; on an
-    # `attach` without it they are the list this second computer's `gas_number`s are mapped
-    # *from* onto the dive's own, and the values its paired rows' blanks take. Defaulting to
-    # empty rather than being required is what let the attach case ship without them once,
-    # with the whole relabelling unreachable.
+    # The incoming dive's cylinders, which an `attach` without the file maps this second
+    # computer's `gas_number`s *from* onto the dive's own, the values its paired rows' blanks
+    # take. Defaulting to empty rather than being required is what let the attach case ship
+    # without them once, with the whole relabelling unreachable. A `fill` and a `belong` leave
+    # the dive's cylinders to the `PlannedDiveFill`.
     mixtures: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class PlannedDiveFill:
+    """A document dive that landed on a dive the caller already has by anything but its
+    identifier, and what it says of the dive itself.
+
+    By its recordings - every one of them placed on stored dives, the earliest of those dives
+    taking this - or by its time, where it or the stored dive holds no recording
+    (`_overlapping`). The stored dive takes each member it leaves empty and keeps every one it
+    holds: its own start, dive time and number are never a fill's, and a list is taken whole
+    or not at all. `values` and `children` are what `_plan_dive` would have written for a dive
+    of its own, less its recordings, which travel as `PlannedRecordingMatch`es.
+    """
+
+    dive_id: int
+    dive_uuid: uuid_pkg.UUID
+    source_uuid: uuid_pkg.UUID
+    values: dict[str, Any]
+    children: dict[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -481,6 +496,9 @@ class ImportPlan:
     # The dives this file creates whose document states no number, by
     # source uuid. Written holding `0`, and numbered by `import_batch` after its last file.
     unnumbered_dives: list[uuid_pkg.UUID] = field(default_factory=list)
+    # The document dives that landed on dives the caller already has, filling what each left
+    # empty. Written after the recording matches, whose recordings a fill may land beside.
+    dive_fills: list[PlannedDiveFill] = field(default_factory=list)
 
     async def portrait_offer(self) -> ImportPortraitOffer | None:
         """The review's portrait fields, the archive's drawn small enough to travel inline."""
@@ -549,6 +567,16 @@ class _HeldFile:
 class _CommonsRow:
     id: int
     saved: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _Described:
+    """One of the caller's stored records as matching by description reads it: its members by
+    column name, and when it was created, which settles a tie."""
+
+    id: int
+    created_at: datetime
+    members: dict[str, Any]
 
 
 # Every single-column bound on `dive` a document can reach. The pair rules
@@ -807,6 +835,14 @@ def _trimmed_or_none(value: str | None) -> str | None:
     return _trimmed(value) or None
 
 
+def _folded(value: Any) -> Any:
+    """A member as matching by description compares it: a text trimmed with its case set aside, as
+    `_key` folds a name, and a blank one absent."""
+    if isinstance(value, str):
+        return value.strip().lower() or None
+    return value
+
+
 class _Planner:
     """One plan, built once.
 
@@ -887,6 +923,11 @@ class _Planner:
         # Incoming recordings that belong to dives this account already has - see
         # `PlannedRecordingMatch`. Filled by `_plan_dives`, walked by the writer.
         self._recording_matches: list[PlannedRecordingMatch] = []
+        self._dive_fills: list[PlannedDiveFill] = []
+        # The stored dives a dive of this document landed on by its time: each takes one.
+        self._overlapped: set[int] = set()
+        # `None` until asked. See `_overlapping`.
+        self._account_has_dives: bool | None = None
         # The dives this file writes with no number of their own - see `ImportPlan`.
         self._unnumbered_dives: list[uuid_pkg.UUID] = []
         # `None` until asked. See `_has_recordings`.
@@ -918,6 +959,9 @@ class _Planner:
         self._tag_index: dict[str, int] = {}
         self._tag_list: list[str] = []
         self._new_tags: dict[str, str] = {}
+        # The stored records matching by description has given a record of this document, by
+        # collection: each takes one and no more (`_described`).
+        self._described_rows: dict[str, set[int]] = {}
 
     # ------------------------------------------------------------------ notes
 
@@ -1048,12 +1092,13 @@ class _Planner:
             # Somebody else's row. Nothing about it is readable from here and nothing about
             # it changes: the import mints a fresh identity, and every reference to the
             # document's uuid follows it, which is what keeps the copy internally
-            # consistent. Idempotence is impossible on this branch by construction - see
-            # `DECISIONS.md` - and the review saying so is the honest guard.
+            # consistent. The sentence says nothing of whose the identifier is: an import
+            # never tells one account anything about another. A second import of the same
+            # document reaches this branch again, and what keeps it from duplicating is the
+            # matching by description that follows (`_described`, `_overlapping`).
             self._note(
                 ImportNoteCode.RECORD_REMAPPED_REFERENCES_FOLLOW,
-                "That identifier already belongs to another account here, so this record was imported under a new "
-                "one. Every reference to it was updated to match.",
+                "This record was imported under a new identifier, and every reference to it was updated to match.",
                 collection=collection,
                 uuid=source_uuid,
             )
@@ -1145,6 +1190,80 @@ class _Planner:
             )
         aliases[key] = record.source_uuid
         return record
+
+    async def _stored_descriptions(
+        self, model: Any, columns: Mapping[str, Any], *, live: bool = True
+    ) -> list[_Described]:
+        """The caller's records of one table a document record can be matched to by what it says,
+        each with the members it is compared on. A deleted one is nothing to an import."""
+        scope = [model.user_id == self._user_id]
+        if live:
+            scope.append(model.is_deleted.is_(False))
+        rows = await self._db.execute(select(model.id, model.created_at, *columns.values()).where(*scope))
+        return [
+            _Described(id=row[0], created_at=row[1], members=dict(zip(columns, row[2:], strict=True))) for row in rows
+        ]
+
+    def _described(
+        self,
+        collection: str,
+        record: PlannedRecord,
+        stored: Sequence[_Described],
+        *,
+        equal: Mapping[str, Any],
+        agreeing: Mapping[str, Any],
+        label: str,
+    ) -> PlannedRecord | None:
+        """The caller's stored record this one describes, as a link - or `None` where none does.
+
+        **Matching by description is the import's alone.** Certifications, courses and service
+        records carry no unique rule, because a card renewed, a course failed and taken again and
+        two services in a day are each two real records, and a form must keep allowing them; but
+        a document that says what the logbook already holds - another instance's export, or the
+        same export imported twice into another account than the one it came from - would
+        otherwise add it again under a fresh identifier every time. So a record is the stored one
+        where every member of `equal` is equal and no member of `agreeing` is stated differently
+        by both, a member one side leaves out contradicting nothing; of several, the one agreeing
+        on more of the members both state, then the one created first. Each stored record takes
+        one record of a document, and two records of one document are never matched to each
+        other: two alike there are two the document meant.
+
+        A link writes nothing, as a name match on a site or a trip writes nothing.
+        """
+        claimed = self._described_rows.setdefault(collection, set())
+        wanted = {member: _folded(value) for member, value in equal.items()}
+        stated = {member: _folded(value) for member, value in agreeing.items()}
+        best: tuple[tuple[int, datetime, int], _Described] | None = None
+        for row in stored:
+            if row.id in claimed or any(_folded(row.members[member]) != value for member, value in wanted.items()):
+                continue
+            both = [
+                (value, theirs)
+                for member, value in stated.items()
+                if value is not None and (theirs := _folded(row.members[member])) is not None
+            ]
+            if any(value != theirs for value, theirs in both):
+                continue
+            rank = (-len(both), row.created_at, row.id)
+            if best is None or rank < best[0]:
+                best = (rank, row)
+        if best is None:
+            return None
+        claimed.add(best[1].id)
+        self._note(
+            ImportNoteCode.RECORD_LINKED,
+            f"Your logbook already has this {label}, so this record was linked to it rather than added again.",
+            collection=collection,
+            uuid=record.source_uuid,
+        )
+        return PlannedRecord(
+            action=Action.LINK, source_uuid=record.source_uuid, uuid=record.source_uuid, row_id=best[1].id
+        )
+
+    def _stored_row(self, collection: str, source_uuid: uuid_pkg.UUID) -> int | None:
+        """The caller's stored row a document record resolved to, where it resolved to one."""
+        record = self._records[collection].get(source_uuid)
+        return None if record is None or record.action is not Action.LINK else record.row_id
 
     def _reference(
         self, collection: str, record_uuid: uuid_pkg.UUID, target: str, target_uuid: uuid_pkg.UUID | None
@@ -1428,6 +1547,7 @@ class _Planner:
             is_archive=self._loaded.is_archive,
             records=self._records,
             recording_matches=self._recording_matches,
+            dive_fills=self._dive_fills,
             unnumbered_dives=self._unnumbered_dives,
             notes=self._notes,
             files_referenced=self._files_referenced,
@@ -1967,15 +2087,32 @@ class _Planner:
         return rows
 
     async def _plan_courses(self) -> None:
+        if not self._document.courses:
+            return
         existing = await self._rows_by_uuid(Course, [course.uuid for course in self._document.courses])
+        stored = await self._stored_descriptions(
+            Course,
+            {
+                "name": Course.name,
+                "agency": Course.agency,
+                "agency_other": Course.agency_other,
+                "status": Course.status,
+                "start_date": Course.start_date,
+                "end_date": Course.end_date,
+            },
+            live=False,
+        )
         for course in self._document.courses:
             self._claim_document_uuid("courses", course)
-            self._records["courses"][course.uuid] = self._plan_course(course, existing)
+            self._records["courses"][course.uuid] = self._plan_course(course, existing, stored)
 
-    def _plan_course(self, course: ImportCourse, existing: dict[uuid_pkg.UUID, _ExistingRow]) -> PlannedRecord:
-        # No name dedupe, deliberately: a course failed once and retaken later is
-        # legitimately the same name twice, and `course` carries no uniqueness beyond its
-        # uuid to say otherwise.
+    def _plan_course(
+        self, course: ImportCourse, existing: dict[uuid_pkg.UUID, _ExistingRow], stored: Sequence[_Described]
+    ) -> PlannedRecord:
+        # No unique rule: a course failed once and retaken later is legitimately the same name
+        # twice. A stored course the document describes - the name, agency and status, the
+        # dates not contradicting - is matched by description instead (`_described`), where one
+        # failed and one passed stay two.
         if (linked := self._linked("courses", course.uuid, existing)) is not None:
             return linked
         name = _trimmed(course.name)
@@ -1992,12 +2129,23 @@ class _Planner:
                 "invented for it.",
             )
         record = self._resolve("courses", course.uuid, existing)
-        agency, agency_other = self._course_agency(course.uuid, course)
-
-        end_date = course.ends_on
-        if end_date is not None and course.starts_on is not None and end_date < course.starts_on:
-            self._dropped("courses", course.uuid, "The end date preceded the start date, and was dropped")
-            end_date = None
+        with self._holding_notes() as held:
+            agency, agency_other = self._course_agency(course.uuid, course)
+            end_date = course.ends_on
+            if end_date is not None and course.starts_on is not None and end_date < course.starts_on:
+                self._dropped("courses", course.uuid, "The end date preceded the start date, and was dropped")
+                end_date = None
+        described = self._described(
+            "courses",
+            record,
+            stored,
+            equal={"name": name, "agency": agency, "agency_other": agency_other, "status": course.status.value},
+            agreeing={"start_date": course.starts_on, "end_date": end_date},
+            label="course",
+        )
+        if described is not None:
+            return described
+        self._release(held)
         record.values = {
             "user_id": self._user_id,
             "name": name,
@@ -2473,17 +2621,31 @@ class _Planner:
         return record
 
     async def _plan_service_records(self) -> None:
+        if not self._document.gear_service_records:
+            return
         existing = await self._rows_by_uuid(
             GearServiceRecord, [record.uuid for record in self._document.gear_service_records]
+        )
+        stored = await self._stored_descriptions(
+            GearServiceRecord,
+            {
+                "gear_item_id": GearServiceRecord.gear_item_id,
+                "kind": GearServiceRecord.kind,
+                "serviced_on": GearServiceRecord.serviced_on,
+                "label": GearServiceRecord.label,
+            },
         )
         for service_record in self._document.gear_service_records:
             self._claim_document_uuid("gear_service_records", service_record)
             self._records["gear_service_records"][service_record.uuid] = self._plan_service_record(
-                service_record, existing
+                service_record, existing, stored
             )
 
     def _plan_service_record(
-        self, service: ImportGearServiceRecord, existing: dict[uuid_pkg.UUID, _ExistingRow]
+        self,
+        service: ImportGearServiceRecord,
+        existing: dict[uuid_pkg.UUID, _ExistingRow],
+        stored: Sequence[_Described],
     ) -> PlannedRecord:
         collection = "gear_service_records"
         if (linked := self._linked(collection, service.uuid, existing)) is not None:
@@ -2508,6 +2670,20 @@ class _Planner:
         record = self._resolve(collection, service.uuid, existing)
         if record.action is Action.SKIP:
             return record
+        # A stored record can describe this one only where both hang on one item: one the
+        # caller already had, which the document's gear record reached.
+        gear_item_id = self._stored_row("gear", gear_uuid)
+        if gear_item_id is not None:
+            described = self._described(
+                collection,
+                record,
+                [row for row in stored if row.members["gear_item_id"] == gear_item_id],
+                equal={"kind": service.type.value, "serviced_on": service.serviced_on},
+                agreeing={"label": service.label},
+                label="service record",
+            )
+            if described is not None:
+                return described
         record.values = {
             "user_id": self._user_id,
             "kind": service.type.value,
@@ -2540,15 +2716,33 @@ class _Planner:
         return record
 
     async def _plan_certifications(self) -> None:
+        if not self._document.certifications:
+            return
         existing = await self._rows_by_uuid(
             Certification, [certification.uuid for certification in self._document.certifications]
         )
+        stored = await self._stored_descriptions(
+            Certification,
+            {
+                "agency": Certification.agency,
+                "agency_other": Certification.agency_other,
+                "name": Certification.name,
+                "certification_number": Certification.certification_number,
+                "certified_on": Certification.certified_on,
+                "expires_on": Certification.expires_on,
+            },
+        )
         for certification in self._document.certifications:
             self._claim_document_uuid("certifications", certification)
-            self._records["certifications"][certification.uuid] = self._plan_certification(certification, existing)
+            self._records["certifications"][certification.uuid] = self._plan_certification(
+                certification, existing, stored
+            )
 
     def _plan_certification(
-        self, certification: ImportCertification, existing: dict[uuid_pkg.UUID, _ExistingRow]
+        self,
+        certification: ImportCertification,
+        existing: dict[uuid_pkg.UUID, _ExistingRow],
+        stored: Sequence[_Described],
     ) -> PlannedRecord:
         collection = "certifications"
         if (linked := self._linked(collection, certification.uuid, existing)) is not None:
@@ -2558,8 +2752,10 @@ class _Planner:
         if not name:
             self._count_unwritten((certification.front_file, certification.back_file))
             return self._skip(collection, certification.uuid, "A certification needs a name, and this one has none.")
-        agency = self._agency(collection, certification.uuid, certification)
+        with self._holding_notes() as held:
+            agency = self._agency(collection, certification.uuid, certification)
         if agency is None:
+            self._release(held)
             self._count_unwritten((certification.front_file, certification.back_file))
             return self._skip(
                 collection,
@@ -2570,6 +2766,22 @@ class _Planner:
         if record.action is Action.SKIP:
             self._count_unwritten((certification.front_file, certification.back_file))
             return record
+        described = self._described(
+            collection,
+            record,
+            stored,
+            equal={"agency": agency[0], "agency_other": agency[1], "name": name},
+            agreeing={
+                "certified_on": certification.certified_on,
+                "expires_on": certification.expires_on,
+                "certification_number": certification.number,
+            },
+            label="certification",
+        )
+        if described is not None:
+            self._count_unwritten((certification.front_file, certification.back_file))
+            return described
+        self._release(held)
 
         record.values = {
             "user_id": self._user_id,
@@ -2720,7 +2932,6 @@ class _Planner:
         dive: ImportDive,
         recordings: list[PlannedRecording],
         sources: list[ImportRecording],
-        values: dict[str, Any],
         mixtures: list[dict[str, Any]],
     ) -> tuple[list[PlannedRecording], int]:
         """Place what belongs to a dive the caller already has, plan every recording's files,
@@ -2744,12 +2955,9 @@ class _Planner:
         belongs to that recording: which is what finds a merge made before merges were
         recorded, whatever its recording names.
 
-        The dive's own *values* ride along on a `fill` only, so a match can still supply
-        readings the stored dive has none of; on an `attach` they are dropped, the recording
-        being a second computer's and the dive's figures the primary recording's. Its
-        **cylinders** ride along on both: on either they fill the blanks of the dive's rows
-        they pair with, and on an attach they are also what the second computer's
-        `gas_number`s are mapped *from*. A `belong` carries neither.
+        The dive's **cylinders** ride along on an `attach`, being what the second computer's
+        `gas_number`s are mapped *from*. Everything else the document says of the dive is the
+        caller's to land (`_fill_from`), whichever gate placed the recording.
 
         The files are planned once every recording is placed, in the document's order, so a
         file the account holds on the recording its own belongs to is no news.
@@ -2760,7 +2968,7 @@ class _Planner:
         # Where each recording went, by its index here: the match's index, or `None` for one left.
         placed: list[int | None] = []
         for index, recording in enumerate(recordings):
-            match, candidate = await self._placement(dive, index, recording, sources[index], values, mixtures)
+            match, candidate = await self._placement(dive, index, recording, sources[index], mixtures)
             if match is None:
                 placed.append(None)
                 continue
@@ -2834,7 +3042,6 @@ class _Planner:
         index: int,
         recording: PlannedRecording,
         source: ImportRecording,
-        values: dict[str, Any],
         mixtures: list[dict[str, Any]],
     ) -> tuple[PlannedRecordingMatch | None, RecordingCandidate | None]:
         """Where one document recording goes, if it is a dive the caller has, and the stored
@@ -2876,8 +3083,6 @@ class _Planner:
                     ordinal=filled.ordinal,
                     # Settled by the caller, once it is known whether the imported file joins it.
                     replaces_profile=False,
-                    dive_values=values,
-                    mixtures=mixtures,
                 )
                 return fill, filled
 
@@ -3082,19 +3287,34 @@ class _Planner:
         # dive is written: a file planned for a skipped one would be counted restored and claim
         # a digest a later dive's copy needs.
         already = len(self._recording_matches)
-        recordings, matched = await self._match_recordings(dive, recordings, sources, record.values, mixtures)
+        recordings, matched = await self._match_recordings(dive, recordings, sources, mixtures)
         if matched and not recordings:
             # Every recording of this dive is now on a dive the caller already has, so
             # there is nothing left for a dive row to hold. Creating one would be the
             # duplicate the gates exist to prevent. The notes above already say which
-            # dive each recording reached.
+            # dive each recording reached, and what the document says of the dive itself
+            # fills the earliest of them.
             #
             # `matched` rather than "the document listed recordings": a dive whose only
             # recording was *dropped* for describing nothing still has everything else
             # the document says about it, and skipping it would lose a real dive over an
             # unusable object inside it.
             self._keep_on_match(already)
+            reached = {match.dive_id: match.dive_uuid for match in self._recording_matches[already:]}
+            dive_id, dive_uuid = await self._earliest(reached)
+            self._fill_from(dive, record, mixtures, dive_id=dive_id, dive_uuid=dive_uuid)
             return PlannedRecord(action=Action.SKIP, source_uuid=dive.uuid, uuid=record.uuid)
+        if not matched:
+            # Nothing placed a recording, so the time is all that is left to ask - and only of a
+            # pair one side of which holds no recording, since between two recorded dives the
+            # strict gate's figures are what keep a repetitive dive out of the one before it.
+            # The imported file is a recording the dive will hold, whatever the document gives.
+            overlapped = await self._overlapping(
+                record.values, holds_recordings=bool(recordings) or self._loaded.kept is not None
+            )
+            if overlapped is not None:
+                self._land_by_time(dive, record, recordings, mixtures, overlapped)
+                return PlannedRecord(action=Action.SKIP, source_uuid=dive.uuid, uuid=record.uuid)
         for message in derived:
             self._note(ImportNoteCode.VALUE_DERIVED, message, collection=collection, uuid=dive.uuid)
         if stated_temperature is None and temperature is not None:
@@ -3108,7 +3328,15 @@ class _Planner:
             )
         recordings = self._keep_on_dive(dive, recordings)
 
-        record.children = {
+        record.children = {**self._dive_children(dive, mixtures), "recordings": recordings}
+        if number is None:
+            self._unnumbered_dives.append(dive.uuid)
+        return record
+
+    def _dive_children(self, dive: ImportDive, mixtures: list[dict[str, Any]]) -> dict[str, Any]:
+        """Everything a document dive names beside its own columns, its recordings aside."""
+        collection = "dives"
+        return {
             "trip_uuid": self._reference(collection, dive.uuid, "trips", dive.trip_uuid),
             "course_uuid": self._reference(collection, dive.uuid, "courses", dive.course_uuid),
             "contact_uuid": self._reference(collection, dive.uuid, "contacts", dive.contact_uuid),
@@ -3118,12 +3346,151 @@ class _Planner:
             "people": self._person_references(collection, dive.uuid, dive.people),
             "tags": self._tag_names(dive.tags, collection=collection, record_uuid=dive.uuid),
             "mixtures": mixtures,
-            "recordings": recordings,
             "conditions": _carried_conditions(dive),
         }
-        if number is None:
-            self._unnumbered_dives.append(dive.uuid)
-        return record
+
+    def _fill_from(
+        self,
+        dive: ImportDive,
+        record: PlannedRecord,
+        mixtures: list[dict[str, Any]],
+        *,
+        dive_id: int,
+        dive_uuid: uuid_pkg.UUID,
+    ) -> None:
+        """Land what a document dive says of itself on the stored dive it matched, which takes
+        what it leaves empty."""
+        self._dive_fills.append(
+            PlannedDiveFill(
+                dive_id=dive_id,
+                dive_uuid=dive_uuid,
+                source_uuid=dive.uuid,
+                values=record.values,
+                children=self._dive_children(dive, mixtures),
+            )
+        )
+
+    async def _earliest(self, dives: Mapping[int, uuid_pkg.UUID]) -> tuple[int, uuid_pkg.UUID]:
+        """Of the stored dives one document dive's recordings reached, the one that began first, on
+        one clock, the lower id breaking a tie."""
+        if len(dives) == 1:
+            [(dive_id, dive_uuid)] = dives.items()
+            return dive_id, dive_uuid
+        rows = (
+            await self._db.execute(
+                select(Dive.id, Dive.start_time, Dive.utc_offset_minutes).where(Dive.id.in_(list(dives)))
+            )
+        ).all()
+        places = seconds_on_one_clock([(row.start_time, row.utc_offset_minutes) for row in rows])
+        _, first = min(zip(places, rows, strict=True), key=lambda pair: (pair[0], pair[1].id))
+        return first.id, dives[first.id]
+
+    async def _overlapping(self, values: Mapping[str, Any], *, holds_recordings: bool) -> Any | None:
+        """The stored dive a document dive nothing placed is, by its time: of the caller's live
+        dives - only those holding no recording, where the document dive holds one - the earliest
+        whose time the document dive's shares, and that no earlier dive of this document took.
+
+        Two dives that each record a time of day share it when, on one clock
+        (`signed_delta_seconds`), the stretches from each one's start through its dive time
+        overlap by at least half the shorter: a dive logged by hand and the computer's record of
+        it start and end apart by a few minutes, and two dives of one day do not overlap at all.
+        Two that record only their day share it when the day and the dive time are equal and
+        their deepest points do not disagree. A dive that records its day alone and one that
+        records a time are never one by time.
+        """
+        if self._account_has_dives is None:
+            self._account_has_dives = (
+                await self._db.execute(
+                    select(Dive.id).where(Dive.user_id == self._user_id, Dive.is_deleted.is_(False)).limit(1)
+                )
+            ).scalar_one_or_none() is not None
+        if not self._account_has_dives:
+            return None
+        start: datetime = values["start_time"]
+        offset: int | None = values["utc_offset_minutes"]
+        date_only: bool = values["start_date_only"]
+        length: int = values["submerged_time"]
+        max_depth: float | None = values["max_depth"]
+        # The candidate window, widened by the dive's own length: the stored column is an
+        # instant or a wall clock labelled UTC, and the comparison on one clock is the one below.
+        reach = CANDIDATE_WINDOW + timedelta(seconds=length)
+        query = select(
+            Dive.id,
+            Dive.uuid,
+            Dive.dive_number,
+            Dive.start_time,
+            Dive.utc_offset_minutes,
+            Dive.submerged_time,
+            Dive.max_depth,
+        ).where(
+            Dive.user_id == self._user_id,
+            Dive.is_deleted.is_(False),
+            Dive.start_date_only.is_(date_only),
+            Dive.start_time >= start - reach,
+            Dive.start_time <= start + reach,
+        )
+        if holds_recordings:
+            query = query.where(~select(DiveRecording.id).where(DiveRecording.dive_id == Dive.id).exists())
+        rows = [
+            row
+            for row in await self._db.execute(query)
+            if row.id not in self._overlapped
+            and (
+                row.start_time == start
+                and row.submerged_time == length
+                and (row.max_depth is None or max_depth is None or row.max_depth == max_depth)
+                if date_only
+                else _share_their_time(
+                    signed_delta_seconds(start, offset, row.start_time, row.utc_offset_minutes),
+                    length,
+                    row.submerged_time,
+                )
+            )
+        ]
+        if not rows:
+            return None
+        places = seconds_on_one_clock([(row.start_time, row.utc_offset_minutes) for row in rows])
+        _, first = min(zip(places, rows, strict=True), key=lambda pair: (pair[0], pair[1].id))
+        self._overlapped.add(first.id)
+        return first
+
+    def _land_by_time(
+        self,
+        dive: ImportDive,
+        record: PlannedRecord,
+        recordings: list[PlannedRecording],
+        mixtures: list[dict[str, Any]],
+        overlapped: Any,
+    ) -> None:
+        """A document dive that is a stored dive by its time: its recordings, and the imported
+        file, attached to that dive as the strict gate attaches one - the first shown by default
+        on a dive that had none - and what it says of itself filling what the dive leaves empty."""
+        for recording in self._keep_on_dive(dive, recordings):
+            self._recording_matches.append(
+                PlannedRecordingMatch(
+                    kind="attach",
+                    dive_id=overlapped.id,
+                    dive_uuid=overlapped.uuid,
+                    source_uuid=dive.uuid,
+                    recording_id=None,
+                    recording=recording,
+                    ordinal=None,
+                    replaces_profile=False,
+                    mixtures=mixtures,
+                )
+            )
+        if overlapped.id not in self._batch_dive_ids:
+            # `0` is the placeholder a dive imported before imports numbered their dives still
+            # holds, not a number the diver gave it.
+            named = f"dive {overlapped.dive_number}" if overlapped.dive_number > 0 else "a dive"
+            self._note(
+                ImportNoteCode.RECORD_LINKED,
+                f"Your logbook already has {named} at this time, so this one was not added again. That dive kept "
+                "everything it already recorded and took what it left empty from this one.",
+                collection="dives",
+                uuid=dive.uuid,
+            )
+        self._fill_from(dive, record, mixtures, dive_id=overlapped.id, dive_uuid=overlapped.uuid)
 
     def _tag_names(
         self, names: Sequence[str], *, collection: str | None = None, record_uuid: uuid_pkg.UUID | None = None
@@ -3664,6 +4031,13 @@ def _person_account(person: ImportPerson) -> uuid_pkg.UUID | None:
         return uuid_pkg.UUID(entry)
     except ValueError:
         return None
+
+
+def _share_their_time(delta: float, length: int, other_length: int) -> bool:
+    """Whether two dives, the first starting `delta` seconds after the second on one clock, are in
+    the water together for at least half the shorter of their two dive times."""
+    shared = min(delta + length, other_length) - max(delta, 0.0)
+    return shared >= min(length, other_length) / 2
 
 
 def _same_person(one: PlannedPersonReference, other: PlannedPersonReference) -> bool:

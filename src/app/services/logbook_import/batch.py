@@ -241,7 +241,9 @@ class _Dives:
             inferred=inferred_paths(loaded.document),
             recordings=_placed_recordings(plan, written),
         )
-        matched = {match.source_uuid for match in plan.recording_matches}
+        matched = {match.source_uuid for match in plan.recording_matches} | {
+            fill.source_uuid for fill in plan.dive_fills
+        }
         documented = {dive.uuid: dive for dive in loaded.document.dives}
         for record in plan.records.get("dives", {}).values():
             source = (member, record.source_uuid)
@@ -261,6 +263,8 @@ class _Dives:
                 self._claim(row, source)
         for match in plan.recording_matches:
             self._touch(match.dive_id, (member, match.source_uuid))
+        for fill in plan.dive_fills:
+            self._touch(fill.dive_id, (member, fill.source_uuid))
         for shown in written.shown_by_default:
             row = self._by_dive[shown.dive_id]
             # A dive this batch created is new, and which of its recordings it shows is part of it.
@@ -620,9 +624,11 @@ async def import_batch(
                 held=staged.held,
                 minted=file_minted,
             )
-            for match in plan.recording_matches:
-                if match.dive_id not in written_dives:
-                    await details.note_before(match.dive_uuid)
+            reached = [(match.dive_id, match.dive_uuid) for match in plan.recording_matches]
+            reached.extend((fill.dive_id, fill.dive_uuid) for fill in plan.dive_fills)
+            for dive_id, dive_uuid in reached:
+                if dive_id not in written_dives:
+                    await details.note_before(dive_uuid)
             written = await write_import(db, user_id=user_id, loaded=row.loaded, plan=plan, staged=staged)
             written_dives.update(written.dive_ids.values())
             unnumbered.extend(written.dive_ids[source] for source in plan.unnumbered_dives)
