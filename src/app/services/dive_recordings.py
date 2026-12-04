@@ -2,8 +2,13 @@
 
 The **only** module that decides whether two records are the same recording, the same
 dive, or neither. Two halves, on the `dive_files.py` idiom: the top one is pure and DB-free
-(`same_device`, `devices_differ`, `delta_seconds`, the three gates, `holds_listed_start`), so the decisions worth
-testing are testable without a database; the bottom one persists.
+(`same_device`, `devices_differ`, `delta_seconds`, the three gates, the profile rule,
+`holds_listed_start`), so the decisions worth testing are testable without a database; the bottom
+one persists.
+
+**The profile rule sets the clocks aside** (`same_dive_by_profile`): two computers' depth lines of
+one dive are one line wherever their clocks put them, which is what joins a computer switched to
+winter time and one that was not. `recording_clocks.py` asks it of stored rows.
 
 **Why any of this exists.** At most one export and one profile per dive would not survive
 three ordinary things a diver does: wearing two computers, exporting one computer

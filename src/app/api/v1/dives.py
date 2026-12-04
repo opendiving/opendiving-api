@@ -1478,6 +1478,14 @@ async def read_dive_merge_candidates(
     `merge_suggested` is true where at least two rows are, until `POST /dive/{uuid}/keep-separate`
     is called on this dive.
 
+    A dive another computer recorded of this one is listed and marked likely the same dive
+    however far apart the two clocks are: one holding a recording whose depth line is the same
+    line as one of this dive's recordings, and no recording of that recording's computer. Of
+    several such dives of one computer, only the one nearest in time is. Where its clock reads
+    7.5 minutes or more from this dive's, it is placed on this dive's clock, over this dive, and
+    its row's `clock_ahead` says how far its clock reads ahead; every other row's is 0. Rows
+    stand in the order of their places.
+
     The answer is cached, and any write to any of the caller's dives drops it. A dive that does
     not exist and one that belongs to another account are the same 404, exactly as
     `GET /dive/{uuid}`.
@@ -1531,9 +1539,12 @@ async def merge_dives(
     one dive. Merging them is the diver's call. From 2 to 100 dives, in any order.
 
     **The earliest dive survives**, by the clock rule import matching uses: by instant where every
-    dive records a UTC offset, by wall clock where any does not. The others are absorbed in that
-    order. Each one's recordings, files, sites, gear, species, people, tags and notes move onto
-    the surviving dive, its notes under a heading naming its number, and its cylinders fill the
+    dive records a UTC offset, by wall clock where any does not. Dives two computers recorded of
+    one dive, whose depth lines agree while their clocks are 7.5 minutes or more apart, are placed
+    where their lines agree, as the merge list places them, so the dive that list shows first
+    survives. The others are absorbed in that order.
+    Each one's recordings, files, sites, gear, species, people, tags and notes move onto the
+    surviving dive, its notes under a heading naming its number, and its cylinders fill the
     blanks of the ones the dives share and join the list where the surviving dive lacks them;
     the dive itself is deleted, no read finds it again and nothing here can be undone. Its uuid
     is the surviving dive's to an import and to `POST /dive-computers/known-dives`: a file or a
@@ -1557,7 +1568,9 @@ async def merge_dives(
     water and the average depth those folded samples hold, a stretch the computer was off
     counting only when it went off in the water; otherwise both stand as the surviving dive had
     them. Either way its maximum depth is the deepest any of its recordings reached, and another
-    computer's cylinder numbering is mapped onto this dive's own list.
+    computer's cylinder numbering is mapped onto this dive's own list. Each recording's
+    `clock_ahead` is worked out again, and where the surviving dive's time was a computer's
+    whose clock read ahead or behind, it moves onto the clock of the one that knows its time zone.
 
     404 when any uuid is not a live dive of yours, exactly as for a dive that does not exist. 422
     when fewer than 2 or more than 100 uuids are given or one is given twice, when any dive was
@@ -1889,8 +1902,8 @@ async def erase_dive_recording(
     Removing the primary recording promotes the next one. The dive's entry and exit fixes are
     derived again from the files it still holds, cleared where none has one if this recording
     held files, and kept if it held none - removing no file, the deletion has no position to
-    take away. 404 unless the caller owns the dive, and 404 again when it has no such
-    recording.
+    take away. The remaining recordings' `clock_ahead` is worked out again. 404 unless the
+    caller owns the dive, and 404 again when it has no such recording.
     """
     db_dive = await _get_owned_dive(db, uuid, current_user)
     await _hold_dive(db, db_dive.id)
@@ -1926,7 +1939,9 @@ async def patch_dive_recording(
     `{"primary": true}` moves it to ordinal 0 and shifts the rest down, keeping their order.
     That decides two things at once: which profile and readouts a single-chart client shows,
     and which one a one-profile-per-dive export writes. Not the dive's entry and exit fixes,
-    which follow the files' attach order whatever recording holds them.
+    which follow the files' attach order whatever recording holds them. Where none of the dive's
+    recordings records a UTC offset, the primary is also the one whose clock the others'
+    `clock_ahead` is measured against, so each is worked out again.
 
     `{"primary": false}` is a 422: some recording has to be primary, so there is no "make
     this one *not* primary" operation, and the diver means to promote a different one. 404

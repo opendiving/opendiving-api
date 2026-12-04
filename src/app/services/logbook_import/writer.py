@@ -1185,10 +1185,14 @@ class _Writer:
             )
 
     async def _settle_clocks(self) -> None:
-        """Every dive whose recordings this import changed - one it created, one a recording
-        landed on - works out its computers' clocks again, its time following them
-        (`settle_clocks`)."""
-        dive_ids = {self.dive_id(record.source_uuid) for record in self._plan.writable("dives")}
+        """Every dive whose recordings this import changed - one it created with more than one,
+        one a recording landed on - works out its computers' clocks again, its time following them
+        (`settle_clocks`). A dive created with one recording has nothing to measure it against."""
+        dive_ids = {
+            self.dive_id(record.source_uuid)
+            for record in self._plan.writable("dives")
+            if len(record.children.get("recordings") or []) > 1
+        }
         dive_ids.update(match.dive_id for match in self._plan.recording_matches)
         for dive_id in sorted(dive_ids):
             await settle_clocks(self._db, dive_id=dive_id)

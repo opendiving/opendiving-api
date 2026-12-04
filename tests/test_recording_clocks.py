@@ -9,6 +9,7 @@ against real rows, so it skips where Postgres is unreachable.
 import json
 import math
 import shutil
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -254,7 +255,10 @@ class TestOneDiveByItsProfile:
             is None
         )
 
-    @pytest.mark.skipif(shutil.which(libdivecomputer.CLI) is None, reason="no divejson-raw on PATH")
+    @pytest.mark.skipif(
+        shutil.which(libdivecomputer.CLI) is None or sys.platform != "linux",
+        reason="no divejson-raw on PATH, or no Linux address-space ceiling to run it under",
+    )
     def test_the_two_computers_originals_are_one_dive_three_hours_apart(self) -> None:
         """Downloaded from a Perdix 3 and a Suunto Ocean worn together: the Ocean's clock reads
         UTC and the Perdix's the local time, and the lines agree 85 s into the Ocean's record."""
@@ -445,6 +449,32 @@ class TestTheImport:
         [note] = [note.message for note in plan.notes if note.code is ImportNoteCode.RECORDING_ATTACHED]
         assert "its depth profile is the one" in note
         assert note.endswith("This computer's clock read an hour ahead of that dive's time.")
+
+    @pytest.mark.asyncio
+    async def test_the_pair_as_recorded_is_one_dive_drawn_as_its_clocks_say(
+        self, db: Session, async_db: AsyncSession, diver: User
+    ) -> None:
+        await _apply(async_db, diver.id, (FIXTURES / "two-computers.ssrf").read_bytes(), "two-computers.ssrf")
+
+        [dive] = await _dives(async_db, diver)
+        assert [recording.clock_ahead for recording in await _recordings(async_db, dive.id)] == [0, 0]
+
+    @pytest.mark.asyncio
+    async def test_a_document_dive_of_two_computers_an_hour_apart_is_created_on_the_zoned_clock(
+        self, db: Session, async_db: AsyncSession, diver: User
+    ) -> None:
+        """Its time is the hour-late computer's, which is listed first; the dive it creates takes
+        the time of the one that knows its time zone."""
+        late, zoned = json.loads(LATE_PERDIX), json.loads(OCEAN_DOCUMENT)
+        late["dives"][0]["recordings"].append(zoned["dives"][0]["recordings"][0])
+
+        await _apply(async_db, diver.id, json.dumps(late).encode())
+
+        [dive] = await _dives(async_db, diver)
+        assert dive.utc_offset_minutes == OFFSET
+        assert abs((dive.start_time - (START + timedelta(seconds=32))).total_seconds()) <= 5
+        ahead = _ahead_by_serial(await _recordings(async_db, dive.id))
+        assert ahead["253810000400"] == 0 and _about(ahead["D9772626"], 3600)
 
     @pytest.mark.asyncio
     async def test_the_hour_late_one_first_then_the_zoned_one_moves_the_dive_onto_the_zoned_clock(

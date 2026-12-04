@@ -320,7 +320,10 @@ async def create_logbook_import(
     dive-computer files - the Suunto app's JSON exports ahead of the rest, each by name. So
     a dive computer's two exports of one dive are one dive with both files, whether they
     arrive together or on two days, and two computers' records of one dive are one dive with
-    two recordings. Where a recording joins a dive you have, and its computer comes before the
+    two recordings - their clocks apart too, by a switch to summer time or a clock never set,
+    where the two depth lines are one line and the two starts within 26 hours of each other; a
+    recording's `clock_ahead` then says how far its computer's clock read ahead of the dive's
+    time. Where a recording joins a dive you have, and its computer comes before the
     one whose recording the dive shows by default in `GET /dive-computers`, it is shown by
     default instead, and the import's log says so on the dive. A dive's first file decides its
     positions, which a later one only fills, and the Suunto app's JSON states each satellite
