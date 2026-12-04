@@ -3082,10 +3082,9 @@ class _Planner:
                     # and computes the slot with `next_ordinal`.
                     ordinal=None,
                     replaces_profile=False,
-                    # **Carried on an attach as well as on a fill**, and with one more
-                    # job: the writer maps this second computer's `gas_number`s from them
-                    # onto the ones the dive already has, as well as filling the blanks of
-                    # the rows they pair with. Without them the mapping has nothing to map
+                    # **Carried on an attach alone**: the writer maps this second computer's
+                    # `gas_number`s from them onto the ones the dive already has, as well as
+                    # filling the blanks of the rows they pair with. Without them the mapping has nothing to map
                     # from and the recording's pressure channels land naming another
                     # computer's tanks - the misattribution `relabel_gas_numbers` exists
                     # to prevent.
