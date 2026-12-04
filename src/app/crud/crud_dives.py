@@ -36,14 +36,13 @@ from ..models.dive_species import DiveSpecies
 from ..models.dive_tag import DiveTag
 from ..schemas.dive import (
     DiveCreateInternal,
-    DiveDelete,
     DiveListSort,
     DiveReadInternal,
     DiveUpdate,
     DiveUpdateInternal,
 )
 
-CRUDDive = FastCRUD[Dive, DiveCreateInternal, DiveUpdate, DiveUpdateInternal, DiveDelete, DiveReadInternal]
+CRUDDive = FastCRUD[Dive, DiveCreateInternal, DiveUpdate, DiveUpdateInternal, DiveUpdate, DiveReadInternal]
 crud_dives = CRUDDive(Dive)
 
 
@@ -247,7 +246,7 @@ async def get_dives_page(
     shape - rows as plain dicts of every column, so the caller reads the internal ids it
     batches its lookups by. Hand-written for `_LIST_ORDERS`, as `get_certifications_page` is.
     """
-    where = (Dive.user_id == user_id, Dive.is_deleted.is_(False), *conditions)
+    where = (Dive.user_id == user_id, *conditions)
     total_count = await db.scalar(select(func.count()).select_from(Dive).where(*where))
     rows = (
         await db.execute(
@@ -258,25 +257,8 @@ async def get_dives_page(
 
 
 async def reassign_dives_to_trip(db: AsyncSession, *, user_id: int, from_trip_id: int, to_trip_id: int) -> int:
-    """Point every one of a diver's live dives on one trip at another, and return how many
-    moved. Does not commit - the caller's delete does, so the two land together.
-
-    Soft-deleted dives are deliberately left behind, and that now costs something it did
-    not use to. They are outside everything the diver can see, and the scope originally
-    preserved the pairing they were logged with - back when the trip was about to be
-    *soft*-deleted and its row survived. It does not preserve anything now: `dive.trip_id`
-    is `ON DELETE SET NULL`, and the caller's `DELETE FROM trip` is real, so the cascade
-    nulls the column on exactly the dives this `UPDATE` skipped. The promise `erase_trip`
-    makes - either the log moved or nothing happened - holds for the log a diver can see
-    and not for the rows underneath it.
-
-    Left as a permanent accepted loss rather than fixed, for the reason
-    `replace_dive_site_on_dives` gives for the identical case on the site half: no surface
-    renders a soft-deleted dive, so there is no visible consequence, and the whole thing
-    disappears if dives ever go hard-delete too. The scope also used to have a second
-    justification - it kept the returned count equal to the number the web app's
-    confirmation dialog had pre-fetched from `GET /dives?trip_uuid=...` - and both that
-    count and that dialog are gone. See DECISIONS.md.
+    """Point every one of a diver's dives on one trip at another, and return how many moved.
+    Does not commit - the caller's delete does, so the two land together.
 
     The count itself outlived its route: `erase_trip` discards it now that `DELETE
     /trip/{uuid}` answers a bare `{"message": ...}`. It is kept because it is the natural
@@ -296,7 +278,7 @@ async def reassign_dives_to_trip(db: AsyncSession, *, user_id: int, from_trip_id
     """
     moved = await db.execute(
         update(Dive)
-        .where(Dive.trip_id == from_trip_id, Dive.user_id == user_id, Dive.is_deleted.is_(False))
+        .where(Dive.trip_id == from_trip_id, Dive.user_id == user_id)
         .values(trip_id=to_trip_id, updated_at=datetime.now(UTC))
         .returning(Dive.id)
     )
@@ -327,7 +309,7 @@ async def assign_candidates_to_trip(
         narrowing.append(part_for_day(parts) == part_index)
     moved = await db.execute(
         update(Dive)
-        .where(Dive.user_id == user_id, Dive.is_deleted.is_(False), candidate_of(parts), *narrowing)
+        .where(Dive.user_id == user_id, candidate_of(parts), *narrowing)
         .values(trip_id=trip_id, updated_at=datetime.now(UTC))
         .returning(Dive.id)
     )

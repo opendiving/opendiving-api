@@ -8,8 +8,9 @@ which any other test states.
 The first is that `crud_X.delete` really issues a `DELETE`. FastCRUD branches on whether
 the model carries `is_deleted` and silently flags the row instead when it does, so
 re-adding `SoftDeleteMixin` to any hard-deleting resource - or copying one of them into a
-new model that then never gets a case here - would turn every cascade in this change back
-off. The cases below call the CRUD layer rather than the route deliberately: the route
+new model that then never gets a case here - would turn its cascades back off. The account
+is the one model that keeps the mixin, and `test_the_account_alone_soft_deletes` fails when
+another joins it. The cases below call the CRUD layer rather than the route deliberately: the route
 tests all stub `delete`, which is exactly the layer in question.
 
 The second is that a name frees its slot. The `ux_*` indexes behind these resources were
@@ -43,13 +44,15 @@ from src.app.api.dependencies import fetch_owned_or_raise
 from src.app.api.v1.gear_service import _owned_gear_item
 from src.app.core.db.database import Base
 from src.app.core.exceptions.http_exceptions import NotFoundException
+from src.app.crud.crud_certifications import crud_certifications
 from src.app.crud.crud_contacts import contact_name_exists, crud_contacts
 from src.app.crud.crud_courses import crud_courses
 from src.app.crud.crud_dive_drafts import crud_dive_drafts
 from src.app.crud.crud_dive_form_presets import crud_dive_form_presets, dive_form_preset_name_exists
 from src.app.crud.crud_dive_sites import crud_dive_sites, dive_site_name_exists
+from src.app.crud.crud_dives import crud_dives
 from src.app.crud.crud_gear_items import crud_gear_items, gear_item_name_exists
-from src.app.crud.crud_gear_service_records import crud_gear_service_records
+from src.app.crud.crud_gear_service_records import crud_gear_service_records, resolve_record_for_user
 from src.app.crud.crud_gear_service_schedules import (
     crud_gear_service_schedules,
     resolve_schedule_for_user,
@@ -59,20 +62,25 @@ from src.app.crud.crud_gear_sets import crud_gear_sets, gear_set_name_exists
 from src.app.crud.crud_people import crud_people, person_name_exists
 from src.app.crud.crud_tags import crud_tags, tag_name_exists
 from src.app.crud.crud_trips import crud_trips, trip_name_exists
+from src.app.models.certification import Certification
 from src.app.models.contact import Contact
 from src.app.models.course import Course
+from src.app.models.dive import Dive
 from src.app.models.dive_draft import DiveDraft
 from src.app.models.dive_form_preset import DiveFormPreset
 from src.app.models.dive_site import DiveSite
 from src.app.models.gear_item import GearItem
+from src.app.models.gear_service_record import GearServiceRecord
 from src.app.models.gear_service_schedule import GearServiceSchedule
 from src.app.models.gear_set import GearSet
 from src.app.models.person import Person
 from src.app.models.tag import Tag
 from src.app.models.trip import Trip
 from src.app.models.user import User
+from src.app.schemas.certification import CertificationReadInternal
 from src.app.schemas.contact import ContactReadInternal
 from src.app.schemas.course import CourseReadInternal
+from src.app.schemas.dive import DiveReadInternal
 from src.app.schemas.dive_draft import DiveDraftReadInternal
 from src.app.schemas.dive_form_preset import DiveFormPresetReadInternal
 from src.app.schemas.dive_site import DiveSiteReadInternal
@@ -83,8 +91,10 @@ from src.app.schemas.tag import TagReadInternal
 from src.app.schemas.trip import TripReadInternal
 from tests.conftest import db_available
 from tests.helpers.generators import (
+    create_certification,
     create_contact,
     create_course,
+    create_dive,
     create_dive_draft,
     create_dive_form_preset,
     create_dive_site,
@@ -152,7 +162,33 @@ async def _resolve_schedule(session: AsyncSession, diver: User, row: Any) -> Any
     return schedule
 
 
+async def _resolve_service_record(session: AsyncSession, diver: User, row: Any) -> Any:
+    """The service-record routes resolve through `resolve_record_for_user` and turn its `None`
+    into the same `NotFoundException` (`api/v1/gear_service.py`), as the schedule's do."""
+    record = await resolve_record_for_user(db=session, record_uuid=row.uuid, user_id=diver.id)
+    if record is None:
+        raise NotFoundException("Service record not found")
+    return record
+
+
 HARD_DELETED_RESOURCES: dict[type[Base], Resource] = {
+    # No `name_exists` on the three below: a dive, a card and a service record each have no
+    # name of their own, and two of each may read alike.
+    Dive: Resource(
+        crud=crud_dives,
+        create=create_dive,
+        resolve=_resolves_through_fetch_owned(crud_dives, DiveReadInternal),
+    ),
+    Certification: Resource(
+        crud=crud_certifications,
+        create=create_certification,
+        resolve=_resolves_through_fetch_owned(crud_certifications, CertificationReadInternal),
+    ),
+    GearServiceRecord: Resource(
+        crud=crud_gear_service_records,
+        create=lambda db, diver: create_gear_service_record(db, diver, create_gear_item(db, diver)),
+        resolve=_resolve_service_record,
+    ),
     Contact: Resource(
         crud=crud_contacts,
         create=create_contact,
@@ -318,6 +354,12 @@ class TestTheRegistryIsComplete:
         resurrected = set(HARD_DELETED_RESOURCES) & soft_deleting_models()
 
         assert sorted(model.__name__ for model in resurrected) == []
+
+    def test_the_account_alone_soft_deletes(self) -> None:
+        """A delete removes the row for every model but the account, whose fortnight of grace
+        is the one undo there is. A model that gains `SoftDeleteMixin` brings back a flag every
+        read of its table would have to filter, and fails here first."""
+        assert sorted(model.__name__ for model in soft_deleting_models()) == ["User"]
 
     def test_only_a_resource_without_a_natural_key_may_omit_its_name_check(self) -> None:
         """`name_exists=None` is an exemption from `TestADeletedNameFreesItsSlot`, so it has

@@ -6,11 +6,9 @@ decides *whose* data ends up in a file the caller downloads. A missing `user_id`
 here would be a cross-account data leak that no writer test could catch, because every
 writer faithfully renders whatever bundle it is handed.
 
-So the two assertions that matter are the boring ones - only the caller's rows, and
-nothing soft-deleted - and they are asserted per table rather than once for dives, since
-each table applies them itself. The second only has three tables left to be wrong about:
-`Dive`, `GearServiceRecord` and `Certification` still soft-delete, and the rest are
-hard-deleted, so `_owned` skips a filter it cannot express rather than one it forgot.
+So the assertion that matters is the boring one - only the caller's rows - and it is
+asserted per table rather than once for dives, since each table applies it itself. Every
+table here hard-deletes, so a deleted row and what pointed at it are simply not there.
 
 Like `test_dive_check_constraints.py`, these are skipped when no database is reachable.
 On a developer's machine that means `POSTGRES_SERVER=localhost` (`src/.env` points at the
@@ -21,6 +19,7 @@ anything skips. See CONTRIBUTING.md.
 from datetime import UTC, date, datetime
 
 import pytest
+from sqlalchemy import delete
 from sqlalchemy.orm import Session
 
 from src.app.core.db.database import async_engine, local_session
@@ -65,7 +64,7 @@ def stranger(db: Session) -> User:
     return create_user(db)
 
 
-def _dive(db: Session, user: User, *, number: int, deleted: bool = False) -> Dive:
+def _dive(db: Session, user: User, *, number: int) -> Dive:
     dive = Dive(
         user_id=user.id,
         dive_number=number,
@@ -73,12 +72,17 @@ def _dive(db: Session, user: User, *, number: int, deleted: bool = False) -> Div
         utc_offset_minutes=120,
         submerged_time=1800,
         notes="",
-        is_deleted=deleted,
     )
     db.add(dive)
     db.commit()
     db.refresh(dive)
     return dive
+
+
+def _delete(db: Session, dive: Dive) -> None:
+    """Delete a dive's row, what points at it going by the cascades."""
+    db.execute(delete(Dive).where(Dive.id == dive.id))
+    db.commit()
 
 
 async def _load(user_id: int) -> ExportBundle:
@@ -117,9 +121,9 @@ class TestScoping:
         assert [dive.id for dive in bundle.dives] == [mine.id]
 
     @pytest.mark.asyncio
-    async def test_soft_deleted_dives_are_excluded(self, db: Session, owner: User):
+    async def test_a_deleted_dive_is_not_in_it(self, db: Session, owner: User):
         live = _dive(db, owner, number=1)
-        _dive(db, owner, number=2, deleted=True)
+        _delete(db, _dive(db, owner, number=2))
 
         bundle = await _load(owner.id)
         assert [dive.id for dive in bundle.dives] == [live.id]
@@ -155,31 +159,6 @@ class TestScoping:
         assert [cert.name for cert in bundle.certifications] == ["Mine"]
 
     @pytest.mark.asyncio
-    async def test_the_three_tables_that_still_soft_delete_are_filtered(self, db: Session, owner: User):
-        """`_owned` branches on whether the model carries the column, so a table gaining
-        one later is filtered by default. These three are what that branch is for; `Dive`
-        has its own test above, and this pins the two that would otherwise be checked
-        nowhere."""
-        item = GearItem(user_id=owner.id, name="Reg", notes="")
-        db.add_all([item, Certification(user_id=owner.id, agency="padi", name="Gone", notes="", is_deleted=True)])
-        db.commit()
-        db.add(
-            GearServiceRecord(
-                user_id=owner.id,
-                gear_item_id=item.id,
-                kind="service",
-                serviced_on=date(2026, 1, 1),
-                dive_count_at_service=0,
-                is_deleted=True,
-            )
-        )
-        db.commit()
-
-        bundle = await _load(owner.id)
-        assert bundle.certifications == []
-        assert bundle.service_records == []
-
-    @pytest.mark.asyncio
     async def test_an_account_with_nothing_in_it_loads_an_empty_bundle(self, owner: User):
         bundle = await _load(owner.id)
         assert bundle.dives == []
@@ -197,20 +176,21 @@ class TestPeople:
         self, db: Session, owner: User, stranger: User
     ):
         """A connected person carries the one thing of the other account the export writes -
-        its public id - and a live dive's references come in the diver's order, roles and
-        all. The stranger's person, and a soft-deleted dive's references, stay out."""
+        its public id - and a dive's references come in the diver's order, roles and
+        all. The stranger's person, and a deleted dive's references, stay out."""
         linked = create_person(db, owner, name="Alex", connected_to=stranger)
         plain = create_person(db, owner, name="Sam")
         create_person(db, stranger, name="Theirs")
-        live, hidden = _dive(db, owner, number=1), _dive(db, owner, number=2, deleted=True)
+        live, deleted = _dive(db, owner, number=1), _dive(db, owner, number=2)
         db.add_all(
             [
                 DivePerson(dive_id=live.id, person_id=plain.id, position=0, role="buddy"),
                 DivePerson(dive_id=live.id, person_id=linked.id, position=1, role=None),
-                DivePerson(dive_id=hidden.id, person_id=plain.id, position=0, role="guide"),
+                DivePerson(dive_id=deleted.id, person_id=plain.id, position=0, role="guide"),
             ]
         )
         db.commit()
+        _delete(db, deleted)
 
         bundle = await _load(owner.id)
 
@@ -222,23 +202,24 @@ class TestPeople:
 
 class TestTags:
     @pytest.mark.asyncio
-    async def test_every_one_of_the_callers_tags_and_a_live_dives_in_its_order(
+    async def test_every_one_of_the_callers_tags_and_a_dives_in_its_order(
         self, db: Session, owner: User, stranger: User
     ):
-        """Every tag, the one no live dive carries included - it is in the account - and a
-        soft-deleted dive's tags stay out of the per-dive map, as its people do."""
+        """Every tag, the one no dive carries included - it is in the account - and a deleted
+        dive's tags stay out of the per-dive map, as its people do."""
         night, wreck = create_tag(db, owner, name="night"), create_tag(db, owner, name="wreck")
         unused = create_tag(db, owner, name="drift")
         create_tag(db, stranger, name="theirs")
-        live, hidden = _dive(db, owner, number=1), _dive(db, owner, number=2, deleted=True)
+        live, deleted = _dive(db, owner, number=1), _dive(db, owner, number=2)
         db.add_all(
             [
                 DiveTag(dive_id=live.id, tag_id=wreck.id, position=0),
                 DiveTag(dive_id=live.id, tag_id=night.id, position=1),
-                DiveTag(dive_id=hidden.id, tag_id=unused.id, position=0),
+                DiveTag(dive_id=deleted.id, tag_id=unused.id, position=0),
             ]
         )
         db.commit()
+        _delete(db, deleted)
 
         bundle = await _load(owner.id)
 

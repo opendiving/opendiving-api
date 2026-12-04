@@ -11,7 +11,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 from uuid6 import uuid7
@@ -324,18 +324,17 @@ class TestFindMergeCandidates:
         assert answer == DiveMergeCandidates(dives=[], merge_suggested=False)
 
     @pytest.mark.asyncio
-    async def test_only_the_callers_live_dives_are_listed(
-        self, db: Session, async_db: AsyncSession, diver: User
-    ) -> None:
+    async def test_only_the_callers_dives_are_listed(self, db: Session, async_db: AsyncSession, diver: User) -> None:
         dives = _log(db, diver)
+        kept = [dive.uuid for dive in dives if dive is not dives[1]]
         stranger = create_user(db)
         _logged(db, stranger, "10:45", 3, number=1)
-        db.execute(update(Dive).where(Dive.id == dives[1].id).values(is_deleted=True))
+        db.execute(delete(Dive).where(Dive.id == dives[1].id))
         db.commit()
 
         answer = await find_merge_candidates(async_db, user_id=diver.id, dive_id=dives[0].id)
 
-        assert [row.uuid for row in answer.dives] == [dive.uuid for dive in dives if dive is not dives[1]]
+        assert [row.uuid for row in answer.dives] == kept
 
 
 @pytest.mark.skipif(not db_available(), reason="No database connection available")
@@ -420,6 +419,7 @@ class TestTheRoutes:
     ) -> None:
         cached, kept = AsyncMock(), AsyncMock()
         monkeypatch.setattr(dives_module, "_get_owned_dive", AsyncMock(side_effect=NotFoundException("Dive not found")))
+        monkeypatch.setattr(dives_module, "_hold_dive", AsyncMock())
         monkeypatch.setattr(dives_module, "_cached_read_dive_merge_candidates", cached)
         monkeypatch.setattr(dives_module, "keep_separate", kept)
 
@@ -439,6 +439,7 @@ class TestTheRoutes:
         db = MagicMock()
         db.commit = AsyncMock(side_effect=lambda: calls.append("commit"))
         monkeypatch.setattr(dives_module, "_get_owned_dive", AsyncMock(return_value=self._dive()))
+        monkeypatch.setattr(dives_module, "_hold_dive", AsyncMock())
         monkeypatch.setattr(dives_module, "keep_separate", AsyncMock(side_effect=lambda *a, **k: calls.append("write")))
         monkeypatch.setattr(
             dives_module, "invalidate_dive_caches", AsyncMock(side_effect=lambda user_id: calls.append("drop"))

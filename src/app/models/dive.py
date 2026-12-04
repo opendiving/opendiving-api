@@ -4,14 +4,15 @@ from sqlalchemy import Boolean, CheckConstraint, DateTime, Float, ForeignKey, In
 from sqlalchemy.orm import Mapped, declared_attr, mapped_column
 
 from ..core.db.database import Base
-from ..core.db.models import PublicUUIDMixin, SoftDeleteMixin, TimestampMixin
+from ..core.db.models import PublicUUIDMixin, TimestampMixin
 
 
-class Dive(Base, PublicUUIDMixin, TimestampMixin, SoftDeleteMixin):
+class Dive(Base, PublicUUIDMixin, TimestampMixin):
     __tablename__ = "dive"
 
     id: Mapped[int] = mapped_column("id", autoincrement=True, nullable=False, primary_key=True, init=False)
-    user_id: Mapped[int] = mapped_column(ForeignKey("user.id", ondelete="CASCADE"), index=True)
+    # No index of its own: `ix_dive_user_id_start_time` and `ix_dive_user_id_stats` lead on it.
+    user_id: Mapped[int] = mapped_column(ForeignKey("user.id", ondelete="CASCADE"))
     dive_number: Mapped[int] = mapped_column(Integer)
     # Always stored as the equivalent UTC instant, regardless of the offset the caller
     # provided it with (see `utc_offset_minutes` below) - Postgres normalizes any
@@ -106,14 +107,6 @@ class Dive(Base, PublicUUIDMixin, TimestampMixin, SoftDeleteMixin):
     # again. Who the diver was with is `dive_person`'s.
     contact_id: Mapped[int | None] = mapped_column(
         ForeignKey("contact.id", ondelete="SET NULL"), default=None, index=True
-    )
-    # The dive this one was merged into, on the merged-away dive's own soft-deleted row: what
-    # an import and the dive-computer list resolve its uuid to, so a file of either record of
-    # a merged dive belongs to the dive it became. Every read still treats the row as deleted.
-    # Indexed because the account purge deletes every dive at once, and each deletion checks
-    # this reference.
-    merged_into_id: Mapped[int | None] = mapped_column(
-        ForeignKey("dive.id", ondelete="SET NULL"), default=None, index=True
     )
     # When the diver said this dive and the ones beside it are separate dives, after the app
     # suggested merging them: the suggestion is not made on this dive again. This app's state
@@ -221,19 +214,9 @@ class Dive(Base, PublicUUIDMixin, TimestampMixin, SoftDeleteMixin):
                 name="ck_dive_start_date_only_has_no_offset",
             ),
             # Serves `_cached_read_dives` (`GET /dives`, by far the hottest query on this
-            # table): `WHERE user_id = ... AND is_deleted = false ORDER BY start_time DESC`.
-            # `is_deleted` isn't a column here - the partial predicate already pins it to
-            # `false`, so Postgres can use this index for both the filter and the sort
-            # without a separate sort step, while staying smaller than a 3-column index.
-            # This replaces the old standalone `is_deleted` index, which was low-value as a
-            # leading column (mostly `false`) and unused elsewhere on this table (every
-            # other dive lookup filters by the `id` primary key instead).
-            Index(
-                "ix_dive_user_id_start_time",
-                "user_id",
-                cls.start_time.desc(),
-                postgresql_where=cls.is_deleted.is_(False),
-            ),
+            # table): `WHERE user_id = ... ORDER BY start_time DESC`, the filter and the sort
+            # from one index with no separate sort step.
+            Index("ix_dive_user_id_start_time", "user_id", cls.start_time.desc()),
             # Serves `services.dive_stats.recalculate_dive_stats`'s
             # `COUNT`/`MAX(max_depth)`/`SUM(submerged_time)` aggregate, run after every dive
             # create/update/delete. `max_depth`/`submerged_time` are `INCLUDE`d (not index key
@@ -243,7 +226,6 @@ class Dive(Base, PublicUUIDMixin, TimestampMixin, SoftDeleteMixin):
             Index(
                 "ix_dive_user_id_stats",
                 "user_id",
-                postgresql_where=cls.is_deleted.is_(False),
                 postgresql_include=["max_depth", "submerged_time"],
             ),
         )

@@ -538,7 +538,7 @@ async def gas_use_history(db: AsyncSession, user_id: int) -> list[DiveGasUsePoin
             Dive.submerged_time,
             Dive.avg_depth,
         )
-        .where(Dive.user_id == user_id, Dive.is_deleted.is_(False))
+        .where(Dive.user_id == user_id)
         .order_by(Dive.start_time, Dive.id)
     )
     dives = list(result)

@@ -4,10 +4,10 @@ from sqlalchemy import BigInteger, Date, ForeignKey, Index, Integer, String, Tex
 from sqlalchemy.orm import Mapped, declared_attr, mapped_column
 
 from ..core.db.database import Base
-from ..core.db.models import PublicUUIDMixin, SoftDeleteMixin, TimestampMixin
+from ..core.db.models import PublicUUIDMixin, TimestampMixin
 
 
-class GearServiceRecord(Base, PublicUUIDMixin, TimestampMixin, SoftDeleteMixin):
+class GearServiceRecord(Base, PublicUUIDMixin, TimestampMixin):
     """One servicing event that actually happened: "this regulator was serviced on
     2026-03-14 at Blue Ocean, 45 EUR".
 
@@ -55,8 +55,7 @@ class GearServiceRecord(Base, PublicUUIDMixin, TimestampMixin, SoftDeleteMixin):
     # Who did the work - a technician's name, or "self" for a home battery swap. The shop
     # is `contact_id` below; this stays free text because a person is not a contact.
     performed_by: Mapped[str | None] = mapped_column(String(255), default=None)
-    # The shop that did the work. `SET NULL` fires for a soft-deleted record too, whose row
-    # is still there to be updated.
+    # The shop that did the work.
     contact_id: Mapped[int | None] = mapped_column(ForeignKey("contact.id", ondelete="SET NULL"), default=None)
     notes: Mapped[str] = mapped_column(Text, default="")
 
@@ -64,34 +63,14 @@ class GearServiceRecord(Base, PublicUUIDMixin, TimestampMixin, SoftDeleteMixin):
     @classmethod
     def __table_args__(cls) -> tuple:
         return (
-            # Serves the gear detail page's "service history, newest first" list.
-            Index(
-                "ix_gear_service_record_gear_item_id_serviced_on",
-                "gear_item_id",
-                cls.serviced_on.desc(),
-                postgresql_where=cls.is_deleted.is_(False),
-            ),
+            # Serves the gear detail page's "service history, newest first" list, and leads on
+            # `gear_item_id` for the item delete's cascade.
+            Index("ix_gear_service_record_gear_item_id_serviced_on", "gear_item_id", cls.serviced_on.desc()),
             # Serves the "latest record for this schedule" lookup that
             # `recalculate_service_schedule` runs after every write, and its batched
-            # `DISTINCT ON` sibling.
-            Index(
-                "ix_gear_service_record_schedule_id_serviced_on",
-                "gear_service_schedule_id",
-                cls.serviced_on.desc(),
-                postgresql_where=cls.is_deleted.is_(False),
-            ),
-            # The two plain indexes below duplicate the leading columns of the two above,
-            # and are not redundant with them: both of those are *partial* on
-            # `is_deleted`, and this is the one table in the five-way hard-delete change
-            # that keeps its soft-delete flag. Postgres runs a referential-integrity
-            # lookup with no predicate of its own, so it cannot prove a partial index
-            # covers the rows it needs and will not use one - it seq-scans instead. Both
-            # FKs here are cascade targets of a delete a diver can trigger from the UI
-            # (`gear_item_id` is `ON DELETE CASCADE`, `gear_service_schedule_id` is
-            # `ON DELETE SET NULL`), so that scan would run on every gear-item and every
-            # schedule delete. Invisible at a few hundred rows; an incident at ten million.
-            Index("ix_gear_service_record_gear_item_id", "gear_item_id"),
-            Index("ix_gear_service_record_schedule_id", "gear_service_schedule_id"),
-            # Plain for the same reason: deleting a contact is a `SET NULL` lookup here.
+            # `DISTINCT ON` sibling, and leads on `gear_service_schedule_id` for the schedule
+            # delete's `SET NULL`.
+            Index("ix_gear_service_record_schedule_id_serviced_on", "gear_service_schedule_id", cls.serviced_on.desc()),
+            # Deleting a contact is a `SET NULL` lookup here.
             Index("ix_gear_service_record_contact_id", "contact_id"),
         )

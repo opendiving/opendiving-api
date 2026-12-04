@@ -22,10 +22,8 @@ class CertificationFile(Base, PublicUUIDMixin, TimestampMixin):
     the move (it was about `deferred()` blobs being easy to load by accident) and survives
     it.
 
-    No `SoftDeleteMixin`. A soft-deleted row holds a file nothing can read; these are
-    hard-deleted, including when their parent certification is soft-deleted (see
-    `erase_certification`). The stored file goes with the row, unlinked after the deleting
-    transaction commits.
+    A row goes with its certification, by the cascade, and the stored file goes with the row,
+    unlinked after the deleting transaction commits (`delete_certification`).
     """
 
     __tablename__ = "certification_file"

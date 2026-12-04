@@ -79,17 +79,8 @@ class DiveProfile(Base, PublicUUIDMixin, TimestampMixin):
     `user_id` either - unlike `dive_file` there is no per-user uniqueness to enforce in
     this table, and every read resolves through `_get_owned_dive`.
 
-    **No dive route reaches the `ON DELETE CASCADE` to `dive`.** Dive deletion is
-    application-level (`is_deleted`), so a dive row goes only with its account, in the purge -
-    the same trap `delete_files_for_dive` and `delete_files_for_certification` exist to work
-    around, and the one the gear tables avoid by being hard-deleted.
-    `delete_profiles_for_dive` in `services/dive_profiles.py` is what removes these rows on a
-    dive's delete.
-
-    The cascade to `dive_recording` **does** fire, because recordings are hard-deleted:
-    removing a recording takes its profile and its files with it in the database rather
-    than in application code. The blobs still need `delete_after_commit`, which is why
-    `services/dive_recordings.py` collects the storage keys before issuing the delete.
+    The cascades to `dive_recording` and to `dive` take these rows: deleting a recording or a
+    dive removes its profiles in the database rather than in application code.
     """
 
     __tablename__ = "dive_profile"

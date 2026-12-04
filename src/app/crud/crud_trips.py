@@ -111,13 +111,12 @@ async def get_figures_for_trips(db: AsyncSession, *, trip_ids: list[int], user_i
     """The dive, dive-site and species counts and the deepest dive of each of these trips, in
     one grouped query.
 
-    Live dives only: `dive_dive_site` and `dive_species` carry no liveness of their own, and a
-    soft-deleted dive's join rows outlive it. Both joins fan each dive out to sites x species
+    Both joins fan each dive out to sites x species
     rows, which is why every count is `DISTINCT` - the species one is the same
     `COUNT(DISTINCT species_id)` `recalculate_dive_stats` writes as `species_seen`. `MAX` reads
     the same depth however many times a dive repeats, so it needs none.
 
-    Every requested id gets an entry, `NO_DIVES` for a trip no live dive names.
+    Every requested id gets an entry, `NO_DIVES` for a trip no dive names.
     """
     if not trip_ids:
         return {}
@@ -132,7 +131,7 @@ async def get_figures_for_trips(db: AsyncSession, *, trip_ids: list[int], user_i
         )
         .outerjoin(DiveDiveSite, DiveDiveSite.dive_id == Dive.id)
         .outerjoin(DiveSpecies, DiveSpecies.dive_id == Dive.id)
-        .where(Dive.trip_id.in_(set(trip_ids)), Dive.user_id == user_id, Dive.is_deleted.is_(False))
+        .where(Dive.trip_id.in_(set(trip_ids)), Dive.user_id == user_id)
         .group_by(Dive.trip_id)
     )
     derived = {
@@ -167,7 +166,7 @@ async def get_candidate_counts_for_trips(
             continue
         attributed = (
             select(part_for_day(parts).label("part_index"))
-            .where(Dive.user_id == user_id, Dive.is_deleted.is_(False), candidate_of(parts))
+            .where(Dive.user_id == user_id, candidate_of(parts))
             .subquery()
         )
         branches.append(
@@ -198,7 +197,6 @@ async def get_contact_uuids_for_trips(
         .where(
             Dive.trip_id.in_(set(trip_ids)),
             Dive.user_id == user_id,
-            Dive.is_deleted.is_(False),
             Dive.contact_id.is_not(None),
         )
         .group_by(Dive.trip_id, Dive.contact_id)
@@ -240,8 +238,7 @@ async def get_trip_uuids_by_ids(db: AsyncSession, trip_ids: list[int], user_id: 
     `ON DELETE SET NULL`, so deleting a trip clears the column on every dive that pointed
     at it rather than leaving an id behind for this lookup to decline - the callers' `None`
     now comes from the row itself, and their `if trip_id is not None` guard is what
-    produces it. This used to filter `is_deleted` and turn a hidden trip into the same
-    null; there is no hidden trip to filter for.
+    produces it.
 
     The `user_id` scope is defence in depth rather than a fix: today every caller passes
     ids taken from the caller's own dives, so a cross-user id cannot arrive. Scoping it

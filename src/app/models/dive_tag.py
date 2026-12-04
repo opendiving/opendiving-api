@@ -7,8 +7,7 @@ from ..core.db.database import Base
 class DiveTag(Base):
     """Join table listing a dive's tags, in the diver's order.
 
-    `DivePerson`'s shape without a role. A tag's delete takes its rows; a dive is
-    soft-deleted and keeps them, which is why a tag's count is of live dives.
+    `DivePerson`'s shape without a role. A tag's delete takes its rows, and so does a dive's.
     """
 
     __tablename__ = "dive_tag"

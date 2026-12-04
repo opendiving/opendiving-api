@@ -4,10 +4,10 @@ from sqlalchemy import Date, ForeignKey, Index, String, Text
 from sqlalchemy.orm import Mapped, declared_attr, mapped_column
 
 from ..core.db.database import Base
-from ..core.db.models import PublicUUIDMixin, SoftDeleteMixin, TimestampMixin
+from ..core.db.models import PublicUUIDMixin, TimestampMixin
 
 
-class Certification(Base, PublicUUIDMixin, TimestampMixin, SoftDeleteMixin):
+class Certification(Base, PublicUUIDMixin, TimestampMixin):
     """A diving certification a user holds - "PADI Advanced Open Water Diver, #1234567,
     June 2019" - together with photos or scans of the physical c-card.
 
@@ -23,7 +23,8 @@ class Certification(Base, PublicUUIDMixin, TimestampMixin, SoftDeleteMixin):
     __tablename__ = "certification"
 
     id: Mapped[int] = mapped_column("id", autoincrement=True, nullable=False, primary_key=True, init=False)
-    user_id: Mapped[int] = mapped_column(ForeignKey("user.id", ondelete="CASCADE"), index=True)
+    # No index of its own: `ix_certification_user_id_certified_on` leads on it.
+    user_id: Mapped[int] = mapped_column(ForeignKey("user.id", ondelete="CASCADE"))
     # Which training agency issued this - see `CertificationAgency` in
     # `schemas/certification.py`, which is the single source of truth for the vocabulary.
     # Stored as a plain string with no DB `CHECK`, exactly like `gear_item.type` and
@@ -65,10 +66,6 @@ class Certification(Base, PublicUUIDMixin, TimestampMixin, SoftDeleteMixin):
     # reference a certification has ever carried, and the same shape as `dive.trip_id`.
     # One course can issue several certifications (TDI's combined Advanced Nitrox + Deco
     # Procedures); a certification names at most one course.
-    #
-    # `ON DELETE SET NULL` fires even for a soft-deleted certification, whose row is still
-    # there to be updated - which is correct: a hidden card must not go on naming a course
-    # that no longer exists.
     course_id: Mapped[int | None] = mapped_column(
         ForeignKey("course.id", ondelete="SET NULL"), default=None, index=True
     )
@@ -86,7 +83,7 @@ class Certification(Base, PublicUUIDMixin, TimestampMixin, SoftDeleteMixin):
     def __table_args__(cls) -> tuple:
         return (
             # Serves `read_certifications` (`GET /certifications`): `WHERE user_id = ...
-            # AND is_deleted = false ORDER BY certified_on DESC NULLS LAST`. Newest first
+            # ORDER BY certified_on DESC NULLS LAST`. Newest first
             # is the useful order here (unlike gear, which sorts by name) - a diver's most
             # recent certification is the one they are usually being asked to show.
             #
@@ -100,7 +97,6 @@ class Certification(Base, PublicUUIDMixin, TimestampMixin, SoftDeleteMixin):
                 "ix_certification_user_id_certified_on",
                 "user_id",
                 cls.certified_on.desc().nullslast(),
-                postgresql_where=cls.is_deleted.is_(False),
             ),
         )
 

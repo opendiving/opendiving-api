@@ -11,10 +11,9 @@ at a time. Nothing downstream catches it: `TestListCacheKeys` in `test_picker_se
 aggregate. It is also invisible to any test run outside the TTL, which is precisely how it would
 ship.
 
-**`TestTheAggregate` is the other.** `dive_species` carries no liveness of its own and its
-`dive_id` cascade is dormant - dives are soft-deleted, so no `DELETE FROM dive` ever fires and
-the join rows of a deleted dive survive it. Forgetting to reach through to `Dive.is_deleted`
-shows a diver dives they deleted, quietly. It is Postgres-backed because the correctness lives
+**`TestTheAggregate` is the other.** `dive_species` carries no owner of its own, so the diver
+is read through the dive, and a deleted dive's rows go with it by the cascade. It is
+Postgres-backed because the correctness lives
 in the SQL: a `GROUP BY` leaning on functional-dependency inference, three aggregates and an
 `EXISTS` are not things a mocked session can be wrong about.
 """
@@ -27,6 +26,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 from uuid6 import uuid7
@@ -42,6 +42,7 @@ from src.app.core.exceptions.http_exceptions import NotFoundException
 from src.app.core.setup import create_application
 from src.app.core.utils import cache as cache_module
 from src.app.core.utils.cache import across_builds, namespaced
+from src.app.models.dive import Dive
 from src.app.models.dive_dive_site import DiveDiveSite
 from src.app.models.dive_species import DiveSpecies
 from src.app.schemas.species import SpeciesLifeListEntry
@@ -361,16 +362,15 @@ class TestTheAggregate:
         assert row["last_seen"].utcoffset() == timedelta(minutes=-720)
 
     @pytest.mark.asyncio
-    async def test_a_soft_deleted_dive_does_not_count(self, db: Session, async_db: AsyncSession) -> None:
-        """**The failure direction that matters**: `dive_species` has no liveness of its own and
-        its `dive_id` cascade never fires, because dives are soft-deleted and no `DELETE FROM
-        dive` is ever issued. Forgetting to reach through shows a diver dives they deleted."""
+    async def test_a_deleted_dive_does_not_count(self, db: Session, async_db: AsyncSession) -> None:
+        """A deleted dive's sightings go with it, by the cascade."""
         diver = create_user(db)
         species = create_species(db)
         self._log(db, diver, species, 1, 2)
-        deleted = create_dive(db, diver, is_deleted=True)
+        deleted = create_dive(db, diver)
         db.add(DiveSpecies(dive_id=deleted.id, species_id=species.id, position=0))
         db.commit()
+        _delete(db, deleted)
 
         page = await species_life_list(async_db, user_id=diver.id, offset=0, limit=10)
 
@@ -384,9 +384,10 @@ class TestTheAggregate:
         there at all, which is also what makes `total_count` match `species_seen`."""
         diver = create_user(db)
         gone = create_species(db)
-        deleted = create_dive(db, diver, is_deleted=True)
+        deleted = create_dive(db, diver)
         db.add(DiveSpecies(dive_id=deleted.id, species_id=gone.id, position=0))
         db.commit()
+        _delete(db, deleted)
 
         page = await species_life_list(async_db, user_id=diver.id, offset=0, limit=10)
 
@@ -497,16 +498,17 @@ class TestTheAggregate:
     async def test_the_total_equals_the_species_seen_stat(self, db: Session, async_db: AsyncSession) -> None:
         """**The cheapest end-to-end check this feature has.** The dashboard tile is
         `COUNT(DISTINCT species_id)` over the same join, computed on the *write* path by
-        `recalculate_dive_stats`, so the two agreeing for any diver is what says both reach
-        through to `Dive.is_deleted` the same way. They are computed by different code in
+        `recalculate_dive_stats`, so the two agreeing for any diver is what says both count
+        the same dives. They are computed by different code in
         different places and nothing but this ties them together."""
         diver = create_user(db)
         for day, species in enumerate((create_species(db), create_species(db), create_species(db)), start=1):
             self._log(db, diver, species, day)
         buried = create_species(db)
-        deleted = create_dive(db, diver, is_deleted=True)
+        deleted = create_dive(db, diver)
         db.add(DiveSpecies(dive_id=deleted.id, species_id=buried.id, position=0))
         db.commit()
+        _delete(db, deleted)
 
         await recalculate_dive_stats(async_db, user_id=diver.id)
         await async_db.commit()
@@ -517,6 +519,12 @@ class TestTheAggregate:
         stats = (await async_db.execute(_stats_for(diver.id))).scalar_one()
         assert isinstance(stats, UserDiveStats)
         assert page["total_count"] == stats.species_seen == 3
+
+
+def _delete(db: Session, dive: Any) -> None:
+    """Delete a dive's row, its sightings and site links going with it by the cascade."""
+    db.execute(delete(Dive).where(Dive.id == dive.id))
+    db.commit()
 
 
 def _stats_for(user_id: int) -> Any:
@@ -572,14 +580,16 @@ class TestTheTripsSpecies:
         day: datetime,
         *sites: Any,
         trip: Any = None,
-        is_deleted: bool = False,
+        deleted: bool = False,
     ) -> None:
-        dive = create_dive(db, diver, trip=trip, is_deleted=is_deleted)
+        dive = create_dive(db, diver, trip=trip)
         dive.start_time = day
         db.add(DiveSpecies(dive_id=dive.id, species_id=species.id, position=0))
         for position, site in enumerate(sites):
             db.add(DiveDiveSite(dive_id=dive.id, dive_site_id=site.id, position=position))
         db.commit()
+        if deleted:
+            _delete(db, dive)
 
     async def _read(self, async_db: AsyncSession, diver: Any, trip: Any) -> dict[str, Any]:
         result: dict[str, Any] = await trips_module.read_trip_species(
@@ -628,15 +638,15 @@ class TestTheTripsSpecies:
             await self._read(async_db, diver, theirs)
 
     @pytest.mark.asyncio
-    async def test_a_soft_deleted_dive_drops_out(self, db: Session, async_db: AsyncSession) -> None:
+    async def test_a_deleted_dive_drops_out(self, db: Session, async_db: AsyncSession) -> None:
         """Its species leaves the page when that was the trip's only sighting, and stops
         counting towards one the trip saw again."""
         diver = create_user(db)
         trip = create_trip(db, diver)
         kept, gone = create_species(db), create_species(db)
         self._log(db, diver, kept, datetime(2026, 6, 2, 9, tzinfo=UTC), trip=trip)
-        self._log(db, diver, kept, datetime(2026, 6, 6, 9, tzinfo=UTC), trip=trip, is_deleted=True)
-        self._log(db, diver, gone, datetime(2026, 6, 4, 9, tzinfo=UTC), trip=trip, is_deleted=True)
+        self._log(db, diver, kept, datetime(2026, 6, 6, 9, tzinfo=UTC), trip=trip, deleted=True)
+        self._log(db, diver, gone, datetime(2026, 6, 4, 9, tzinfo=UTC), trip=trip, deleted=True)
 
         page = await self._read(async_db, diver, trip)
 
@@ -800,12 +810,14 @@ class TestTheDetailRoute:
 
 @pytest.mark.skipif(not db_available(), reason="requires a database")
 class TestTheSiteCount:
-    def _log(self, db: Session, diver: Any, species: Any, *sites: Any, is_deleted: bool = False) -> Any:
-        dive = create_dive(db, diver, is_deleted=is_deleted)
+    def _log(self, db: Session, diver: Any, species: Any, *sites: Any, deleted: bool = False) -> Any:
+        dive = create_dive(db, diver)
         db.add(DiveSpecies(dive_id=dive.id, species_id=species.id, position=0))
         for position, site in enumerate(sites):
             db.add(DiveDiveSite(dive_id=dive.id, dive_site_id=site.id, position=position))
         db.commit()
+        if deleted:
+            _delete(db, dive)
         return dive
 
     @pytest.mark.asyncio
@@ -831,7 +843,7 @@ class TestTheSiteCount:
         diver = create_user(db)
         species = create_species(db)
         self._log(db, diver, species, create_dive_site(db, diver))
-        self._log(db, diver, species, create_dive_site(db, diver), is_deleted=True)
+        self._log(db, diver, species, create_dive_site(db, diver), deleted=True)
 
         detail = await species_life_list_detail(async_db, user_id=diver.id, species_uuid=species.uuid)
 
@@ -906,7 +918,7 @@ class TestTheSiteCount:
         diver = create_user(db)
         someone_else = create_user(db)
         deleted_only, theirs, unseen = create_species(db), create_species(db), create_species(db)
-        self._log(db, diver, deleted_only, is_deleted=True)
+        self._log(db, diver, deleted_only, deleted=True)
         self._log(db, someone_else, theirs, create_dive_site(db, someone_else))
 
         for species in (deleted_only, theirs, unseen):

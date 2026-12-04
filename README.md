@@ -24,8 +24,7 @@ else; what is here is the source, and the notes for working on it.
 
 - **Dive log API** — dives with gas mixtures (O₂/He, pressures), multiple ordered dive sites per
   dive, trips, weights, water type, altitude, the kind of dive, a rating, tags, the air temperature,
-  current, waves and weather, how the diver got in and the boat's name, and notes. Soft deletes
-  throughout.
+  current, waves and weather, how the diver got in and the boat's name, and notes.
 - **Dive sites** — each with its other names, its entries in OpenStreetMap or Wikidata, the depth
   range dived there, the water, the altitude, how divers get in and tags from the same vocabulary as
   dives, and a summary of your own dives there: how many, the last, the deepest, the species seen
@@ -361,11 +360,6 @@ curl -X POST http://localhost:8000/api/v1/import/{uuid}/apply \
   `docker compose exec api python -m src.scripts.backfill_depth_outlines --dry-run`, then without
   `--dry-run`. It rewrites each stored outline from its profile's samples and nothing else; until it
   runs, the dive list draws the outlines stored before.
-- Once, after the release that takes a fold's start and end values by side:
-  `docker compose exec api python -m src.scripts.backfill_folded_dives --dry-run`, then without
-  `--dry-run`. It ends each dive merged before on the later record's CNS, OTU, tank pressure and
-  exit fix, lists every value it changes, and names each dive whose cylinders and fixes it leaves
-  for you.
 
 ## Related repositories
 

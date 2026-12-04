@@ -15,10 +15,11 @@ from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastcrud import PaginatedListResponse, compute_offset, paginated_response
+from sqlalchemy import delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ...api.dependencies import get_current_user
+from ...api.dependencies import get_current_user, hold_or_raise
 from ...api.integrity import refuse_vanished_reference
 from ...core.db.database import async_get_db
 from ...core.exceptions.http_exceptions import (
@@ -257,8 +258,7 @@ async def _cached_read_schedules(
     # READ COMMITTED, so a `DELETE /gear-item/{uuid}` committing between them takes the
     # schedule with it (`ON DELETE CASCADE`) and leaves an id here that resolves to nothing.
     # Dropping the row is what a fresh read a moment later returns anyway; indexing would be
-    # a `KeyError` and a 500. Unreachable while these five soft-deleted, since the row
-    # survived - see `get_gear_item_uuids_by_id`.
+    # a `KeyError` and a 500 - see `get_gear_item_uuids_by_id`.
     data["data"] = [
         _to_public_schedule(row, user_uuid=user_uuid, gear_item_uuid=item_uuid).model_dump()
         for row in data["data"]
@@ -529,7 +529,7 @@ async def _cached_read_records(
 ) -> dict:
     """Fetches (and caches) a user's paginated service history, newest work first.
     Authorization happens in the route - see `_cached_read_schedules`."""
-    filters: dict[str, Any] = {"user_id": user_id, "is_deleted": False}
+    filters: dict[str, Any] = {"user_id": user_id}
     if gear_item_id is not None:
         filters["gear_item_id"] = gear_item_id
     if gear_service_schedule_id is not None:
@@ -582,8 +582,7 @@ async def _schedule_uuids_by_id(db: AsyncSession, schedule_ids: list[int | None]
     has no entry for it. `gear_service_schedule_uuid` is `UUID | None` and documented as
     null when the rule is gone, which is exactly the state that produces.
 
-    No liveness filter, and none is reachable - a schedule row cannot outlive itself. It
-    carried one through the soft-delete era for the same reason the null exists; see
+    No liveness filter, and none is reachable - a schedule row cannot outlive itself; see
     "`get_gear_item_uuids_by_id` filters nothing, and no call site indexes its mapping
     directly" in DECISIONS.md.
     """
@@ -650,7 +649,7 @@ async def _cached_read_record(
 ) -> GearServiceRecordRead:
     """Fetches (and caches) a single service record. Authorization happens in the route."""
     db_record = await crud_gear_service_records.get(
-        db=db, uuid=uuid, is_deleted=False, schema_to_select=GearServiceRecordReadInternal, return_as_model=True
+        db=db, uuid=uuid, schema_to_select=GearServiceRecordReadInternal, return_as_model=True
     )
     if db_record is None:
         raise NotFoundException("Service record not found")
@@ -721,6 +720,7 @@ async def patch_gear_service_record(
     record = await resolve_record_for_user(db=db, record_uuid=uuid, user_id=current_user["id"])
     if record is None:
         raise NotFoundException("Service record not found")
+    await hold_or_raise(db, GearServiceRecord, record.id, not_found_message="Service record not found")
 
     update_data = values.model_dump(exclude_unset=True, exclude={"contact_uuid"})
     if "contact_uuid" in values.model_fields_set:
@@ -758,9 +758,12 @@ async def erase_gear_service_record(
     record = await resolve_record_for_user(db=db, record_uuid=uuid, user_id=current_user["id"])
     if record is None:
         raise NotFoundException("Service record not found")
+    await hold_or_raise(db, GearServiceRecord, record.id, not_found_message="Service record not found", for_delete=True)
 
-    await crud_gear_service_records.delete(db=db, uuid=uuid)
-    if record.gear_service_schedule_id is not None:
+    await db.execute(delete(GearServiceRecord).where(GearServiceRecord.id == record.id))
+    if record.gear_service_schedule_id is None:
+        await db.commit()
+    else:
         await recalculate_service_schedule(db=db, schedule_id=record.gear_service_schedule_id)
     await invalidate_gear_caches(record.user_id)
 

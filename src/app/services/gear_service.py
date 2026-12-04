@@ -254,7 +254,6 @@ async def recalculate_service_schedule(db: AsyncSession, schedule_id: int, commi
             )
             .where(
                 GearServiceRecord.gear_service_schedule_id == schedule_id,
-                GearServiceRecord.is_deleted.is_(False),
             )
             .order_by(GearServiceRecord.serviced_on.desc(), GearServiceRecord.id.desc())
             .limit(1)
@@ -331,7 +330,6 @@ async def reconstruct_dive_time_snapshots(
             select(func.coalesce(func.sum(Dive.submerged_time), 0))
             .where(
                 Dive.user_id == model.user_id,
-                Dive.is_deleted.is_(False),
                 Dive.created_at <= model.created_at,
                 or_(listed.exists(), vessel.exists()),
             )

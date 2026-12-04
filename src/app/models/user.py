@@ -101,10 +101,8 @@ class User(Base, PublicUUIDMixin, TimestampMixin, SoftDeleteMixin):
     # year `send_year_in_review` last sent this diver a review of. Null is "never sent".
     year_in_review_sent_for: Mapped[int | None] = mapped_column(Integer, default=None)
 
-    # Overrides `SoftDeleteMixin.is_deleted` to add an index: unlike Dive, Certification and
-    # GearServiceRecord (each of which has a compound partial index whose predicate already
-    # pins `is_deleted`), no other index on this table covers it. Trip and DiveSite used to
-    # be on that list and are hard-deleted now, so they have no such column to cover.
+    # Overrides `SoftDeleteMixin.is_deleted` to add an index, since no other index on this
+    # table covers it. The account is the one model that soft-deletes.
     is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, index=True, kw_only=True)
 
     @declared_attr.directive

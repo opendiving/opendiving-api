@@ -18,7 +18,7 @@ from src.app.core.config import (
     EnvironmentOption,
     Settings,
 )
-from tests.helpers.model_metadata import divers_own_hard_deleted, soft_deleting_models
+from tests.helpers.model_metadata import divers_own_hard_deleted
 
 
 def _settings(**overrides):
@@ -162,11 +162,7 @@ class TestThePanelIsHandedThePlainCredentials:
 # as text - importing `register_admin_views` means constructing a `CRUDAdmin`, which wants a
 # database. `tests/helpers/model_metadata.py` holds the predicates and the reason each model
 # it excludes is excluded; `test_hard_delete.py` is what fails when a new one is neither.
-#
-# `User` is the one soft-deleting model the panel registers without `delete`, and for its own
-# reason: the account-deletion flow, not this one.
 PANEL_HARD_DELETED = sorted(model.__name__ for model in divers_own_hard_deleted())
-PANEL_SOFT_DELETING = sorted({model.__name__ for model in soft_deleting_models()} - {"User"})
 
 
 class TestHardDeletedModelsCannotBeDeletedFromThePanel:
@@ -177,12 +173,10 @@ class TestHardDeletedModelsCannotBeDeletedFromThePanel:
     would otherwise arrive with no case anywhere and nothing would fail. The rest is
     asserted against the source for the same reason `TestDefaults` below is - importing
     `register_admin_views` means constructing a `CRUDAdmin`, which wants a database - and
-    it is worth asserting at all because the button looks harmless and is not. FastCRUD's
-    `delete` branches on whether the model carries `is_deleted`; since these lost it, the
-    panel's delete would take the `DELETE FROM` branch and destroy the row, its schedules,
-    its service records and every join row through the FK cascades. With **no cache
-    invalidation**, which is route-level only, so Redis would go on serving the deleted
-    rows for the rest of the TTL.
+    it is worth asserting at all because the button looks harmless and is not: the panel's
+    delete destroys the row and every row pointing at it through the FK cascades, with **no
+    stored file unlinked, no figure recalculated and no cache invalidation**, which are
+    route-level only.
     """
 
     @staticmethod
@@ -206,11 +200,10 @@ class TestHardDeletedModelsCannotBeDeletedFromThePanel:
         # A site is written with its owner's saved row, which the panel's form cannot add.
         assert ('"view", "update"' if model == "DiveSite" else '"view", "create", "update"') in actions, model
 
-    @pytest.mark.parametrize("model", PANEL_SOFT_DELETING)
-    def test_the_soft_deleting_models_keep_theirs(self, model: str):
-        """The distinction is soft-delete, not caution: these still flag a row rather than
-        removing it, so the panel's delete stays what it always was for them."""
-        assert '"delete"' in self._actions_for(model), model
+    def test_the_merged_uuids_are_not_registered(self):
+        """`DiveMergedUuid` holds what a merge left an import and the dive-computer list to
+        resolve; a form that wrote one could point a uuid at another diver's dive."""
+        assert "model=DiveMergedUuid," not in self._views_source()
 
 
 class TestTheGlobalCatalogCannotBeDeletedFromThePanel:

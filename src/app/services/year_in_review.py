@@ -129,7 +129,6 @@ async def year_in_review(db: AsyncSession, user_id: int, year: int) -> YearInRev
             select(Dive.id, Dive.uuid, Dive.start_time, Dive.utc_offset_minutes, Dive.max_depth, Dive.submerged_time)
             .where(
                 Dive.user_id == user_id,
-                Dive.is_deleted.is_(False),
                 Dive.start_time >= window_start,
                 Dive.start_time < window_end,
             )
@@ -162,7 +161,7 @@ async def year_in_review(db: AsyncSession, user_id: int, year: int) -> YearInRev
         await db.execute(
             select(DiveSpecies.species_id, Dive.start_time, Dive.utc_offset_minutes)
             .join(Dive, Dive.id == DiveSpecies.dive_id)
-            .where(Dive.user_id == user_id, Dive.is_deleted.is_(False), Dive.start_time < window_end)
+            .where(Dive.user_id == user_id, Dive.start_time < window_end)
         )
     ).all()
 

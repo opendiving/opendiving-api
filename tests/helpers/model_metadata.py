@@ -1,10 +1,9 @@
 """Which models hard-delete, read off the models themselves.
 
-`test_hard_delete.py` and `test_admin_config.py` both need this, and what they used to have
-was a copy of it hand-written in each. FastCRUD's `.delete()` branches on whether a model
-carries `SoftDeleteMixin` - it flags `is_deleted` when it does and issues a real
-`DELETE FROM` when it does not - so the mixin is the whole predicate, and asking the models
-is the only account of it that cannot fall behind them.
+`test_hard_delete.py` and `test_admin_config.py` both need this. FastCRUD's `.delete()`
+branches on whether a model carries `SoftDeleteMixin` - it flags `is_deleted` when it does and
+issues a real `DELETE FROM` when it does not - so the mixin is the whole predicate, and asking
+the models is the only account of it that cannot fall behind them.
 
 Needs no database, and nothing from `Settings` beyond what importing the package already
 requires.
@@ -113,6 +112,12 @@ NOT_A_DIVERS_OWN_RESOURCE: dict[str, str] = {
         "does: the row stays so the diver still reads how it ended, and a second withdraw is a 409. The "
         "row goes with its account or its private site, through the cascades. A panel form that wrote "
         "one could accept a proposal around the record rules, so it is not registered there either."
+    ),
+    "DiveMergedUuid": (
+        "A uuid a merge removed, naming the dive that holds it now. No route names one: `POST /dives/merge` "
+        "writes it and carries it to a later survivor, the dive's delete takes it by the cascade, and "
+        "`tests/test_dive_merge_rows.py` pins all three. Not registered in the panel, where a form could point "
+        "a uuid at another diver's dive."
     ),
     "DiveSiteHistory": (
         "An entry in a Commons record's history, which nothing rewrites: no route updates or deletes one, "

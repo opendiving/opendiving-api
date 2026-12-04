@@ -11,8 +11,7 @@ class DivePerson(Base):
     plain string with no `CHECK`, like every stored vocabulary here. `position` keeps the
     diver's order. `TripPerson` and `CoursePerson` are the same shape for their hosts.
 
-    Both cascades fire in one direction only: a person's delete takes its rows, while a
-    dive is soft-deleted and keeps them - which is why `dive_count` counts live dives.
+    A person's delete takes its rows, and so does a dive's.
     """
 
     __tablename__ = "dive_person"

@@ -7,7 +7,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..models.certification import Certification
 from ..schemas.certification import (
     CertificationCreateInternal,
-    CertificationDelete,
     CertificationExpiringItem,
     CertificationReadInternal,
     CertificationUpdate,
@@ -19,7 +18,7 @@ CRUDCertification = FastCRUD[
     CertificationCreateInternal,
     CertificationUpdate,
     CertificationUpdateInternal,
-    CertificationDelete,
+    CertificationUpdate,
     CertificationReadInternal,
 ]
 crud_certifications = CRUDCertification(Certification)
@@ -67,10 +66,7 @@ async def get_certifications_page(
     course's own page reads. It is the internal id rather than the public uuid because the
     route resolves that once and puts the same value in the cache key.
     """
-    conditions: tuple[ColumnElement[bool], ...] = (
-        Certification.user_id == user_id,
-        Certification.is_deleted.is_(False),
-    )
+    conditions: tuple[ColumnElement[bool], ...] = (Certification.user_id == user_id,)
     if course_id is not None:
         conditions += (Certification.course_id == course_id,)
 
@@ -93,9 +89,7 @@ async def get_every_certification(db: AsyncSession, *, user_id: int) -> list[dic
     column - what a check-in link's summary prints."""
     rows = (
         await db.execute(
-            select(*Certification.__table__.columns)
-            .where(Certification.user_id == user_id, Certification.is_deleted.is_(False))
-            .order_by(*_LIST_ORDER)
+            select(*Certification.__table__.columns).where(Certification.user_id == user_id).order_by(*_LIST_ORDER)
         )
     ).mappings()
     return [dict(row) for row in rows]
@@ -128,7 +122,6 @@ async def get_expiring_overview_for_user(
         )
         .where(
             Certification.user_id == user_id,
-            Certification.is_deleted.is_(False),
             Certification.expires_on.is_not(None),
         )
         .order_by(Certification.expires_on.asc(), Certification.name)

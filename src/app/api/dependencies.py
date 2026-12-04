@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..authorization.policy import authorize_content
 from ..authorization.scopes import validate_scopes
-from ..core.db.database import async_get_db
+from ..core.db.database import async_get_db, hold_row
 from ..core.exceptions.http_exceptions import ForbiddenException, NotFoundException, UnauthorizedException
 from ..core.security import (
     TokenType,
@@ -289,24 +289,13 @@ async def fetch_owned_or_raise[OwnedRowT: OwnedRow](
     owner" and its absence beside a 404 in the access log means "absent" - the same
     distinction, without the volume. Raise the level to see both.
 
-    A soft-deleted row reads as absent. The filter applies only to the models that carry the
-    column - of those routed through here, `Dive` and `Certification`; the rest are
-    hard-deleted. The check is on the model rather than unconditional because FastCRUD's
-    `get_model_column` raises `ValueError` for a column the model lacks instead of ignoring
-    it, so an unconditional filter would turn every `GET`/`PATCH`/`DELETE` on the others
-    into a 500.
-
     Note the two intentional non-users: `api.v1.gear_service._owned_gear_item` and
     `api.v1.gear_sets._resolve_item_ids` answer 422 for both cases, because there the
     uuid is a reference inside a request body rather than the resource being addressed,
     and a 404 would name the wrong thing as missing - the request, not the route's
     resource.
     """
-    filters: dict[str, Any] = {"uuid": uuid}
-    if hasattr(crud.model, "is_deleted"):
-        filters["is_deleted"] = False
-
-    row = await crud.get(db=db, schema_to_select=schema, return_as_model=True, **filters)
+    row = await crud.get(db=db, schema_to_select=schema, return_as_model=True, uuid=uuid)
     if row is None:
         logger.debug("Owned-row lookup: no %s with uuid %s exists", schema.__name__, uuid)
         raise NotFoundException(not_found_message)
@@ -323,3 +312,13 @@ async def fetch_owned_or_raise[OwnedRowT: OwnedRow](
         raise NotFoundException(not_found_message)
 
     return row
+
+
+async def hold_or_raise(
+    db: AsyncSession, model: Any, row_id: int, *, not_found_message: str, for_delete: bool = False
+) -> None:
+    """`hold_row` on a row the route resolved, answering the route's own 404 when a delete of it
+    committed since. Every route that writes to a dive, a certification or a gear service record,
+    or beneath one, takes it before its first write."""
+    if not await hold_row(db, model, row_id, for_delete=for_delete):
+        raise NotFoundException(not_found_message)

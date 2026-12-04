@@ -94,7 +94,7 @@ async def load_dive_detail(
 ) -> DiveReadWithMixtures:
     """One live dive with everything a read embeds, or a 404. Checks no ownership: the caller
     has settled that, and `user_id` is the dive's owner."""
-    db_dive = await crud_dives.get(db=db, uuid=uuid, is_deleted=False, schema_to_select=DiveReadInternal)
+    db_dive = await crud_dives.get(db=db, uuid=uuid, schema_to_select=DiveReadInternal)
     if db_dive is None:
         raise NotFoundException("Dive not found")
     db_dive = cast(dict[str, Any], db_dive)

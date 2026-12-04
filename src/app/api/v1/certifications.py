@@ -6,7 +6,7 @@ from fastcrud import PaginatedListResponse, compute_offset, paginated_response
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ...api.dependencies import fetch_owned_or_raise, get_current_user, get_downloading_user
+from ...api.dependencies import fetch_owned_or_raise, get_current_user, get_downloading_user, hold_or_raise
 from ...api.integrity import refuse_vanished_reference
 from ...core.db.database import async_get_db
 from ...core.exceptions.http_exceptions import NotFoundException, UnprocessableEntityException
@@ -37,9 +37,10 @@ from ...schemas.certification import (
 from ...schemas.person import PERSON_NOT_FOUND
 from ...services.cache_invalidation import invalidate_certification_caches
 from ...services.certification_files import (
+    CertificationGoneError,
     UnsupportedCardFileError,
+    delete_certification,
     delete_certification_file,
-    delete_files_for_certification,
     get_certification_file_sha256,
     get_file_infos_for_certifications,
     load_certification_file,
@@ -138,6 +139,14 @@ async def _get_owned_certification(
         current_user=current_user,
         schema=CertificationReadInternal,
         not_found_message="Certification not found",
+    )
+
+
+async def _hold_certification(db: AsyncSession, certification_id: int, *, for_delete: bool = False) -> None:
+    """Hold a certification the route resolved before it writes to it or beneath it - see
+    `hold_or_raise`."""
+    await hold_or_raise(
+        db, Certification, certification_id, not_found_message="Certification not found", for_delete=for_delete
     )
 
 
@@ -312,7 +321,7 @@ async def _cached_read_certification(
     the route before this is ever reached - see `_cached_read_certifications`.
     """
     db_certification = await crud_certifications.get(
-        db=db, uuid=uuid, is_deleted=False, schema_to_select=CertificationReadInternal, return_as_model=True
+        db=db, uuid=uuid, schema_to_select=CertificationReadInternal, return_as_model=True
     )
     if db_certification is None:
         raise NotFoundException("Certification not found")
@@ -378,6 +387,7 @@ async def patch_certification(
     422. `contact_uuid` and `instructor_uuid` work the same way.
     """
     db_certification = await _get_owned_certification(db, uuid, current_user)
+    await _hold_certification(db, db_certification.id)
 
     update_data = values.model_dump(exclude={"course_uuid", "contact_uuid", "instructor_uuid"}, exclude_unset=True)
     if "agency" in update_data or "agency_other" in update_data:
@@ -438,15 +448,11 @@ async def erase_certification(
     404 unless the caller owns it, exactly as for a certification that doesn't exist, and a
     second `DELETE` on the same uuid is a 404 too. The card files are deleted for good.
     """
-    # The files go for good because they are the bulk of what this feature stores and nothing
-    # can read them once the certification is gone; the row itself is only soft-deleted, as a
-    # dive's is. `is_deleted` is application-level, so this delete never reaches the
-    # `ON DELETE CASCADE` on `certification_file.certification_id` and the files have to be
-    # removed explicitly.
     db_certification = await _get_owned_certification(db, uuid, current_user)
+    await _hold_certification(db, db_certification.id, for_delete=True)
 
-    await delete_files_for_certification(db=db, certification_id=db_certification.id, commit=False)
-    await crud_certifications.delete(db=db, uuid=uuid)
+    await delete_certification(db, certification_id=db_certification.id)
+    await db.commit()
     await invalidate_certification_caches(db_certification.user_id)
 
     return {"message": "Certification deleted"}
@@ -487,6 +493,8 @@ async def write_certification_file(
         )
     except UnsupportedCardFileError as exc:
         raise HTTPException(status_code=415, detail=str(exc)) from exc
+    except CertificationGoneError as exc:
+        raise NotFoundException("Certification not found") from exc
 
     # Certification reads embed this file's metadata, so they're now stale.
     await invalidate_certification_caches(db_certification.user_id)
@@ -564,6 +572,7 @@ async def erase_certification_file(
     delete reports the absence instead of succeeding quietly.
     """
     db_certification = await _get_owned_certification(db, uuid, current_user)
+    await _hold_certification(db, db_certification.id)
 
     deleted = await delete_certification_file(db=db, certification_id=db_certification.id, side=side)
     if not deleted:

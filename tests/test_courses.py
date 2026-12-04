@@ -1177,25 +1177,6 @@ class TestDeletingACourseUnlinksItsChildren:
         assert surviving_dive is not None and surviving_dive.course_id is None
         assert surviving_certification is not None and surviving_certification.course_id is None
 
-    @pytest.mark.asyncio
-    async def test_a_soft_deleted_certification_is_unlinked_too(
-        self, db: Session, async_db: AsyncSession, diver: User
-    ) -> None:
-        """The row is still there to be updated, so the FK fires on it like any other -
-        which is correct: a hidden card must not go on naming a course that is gone."""
-        course = create_course(db, diver)
-        course_uuid = course.uuid
-        certification = create_certification(db, diver, course=course)
-        certification.is_deleted = True
-        db.commit()
-        certification_id = certification.id
-
-        await crud_courses.delete(db=async_db, uuid=course_uuid)
-
-        db.expunge_all()
-        hidden = db.get(Certification, certification_id)
-        assert hidden is not None and hidden.course_id is None
-
 
 @pytest.mark.skipif(not db_available(), reason="No database connection available")
 class TestCourseUuidLookupScoping:

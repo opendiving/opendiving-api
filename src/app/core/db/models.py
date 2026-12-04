@@ -37,11 +37,11 @@ class TimestampMixin(MappedAsDataclass):
 
 class SoftDeleteMixin(MappedAsDataclass):
     """Adds `deleted_at`/`is_deleted` columns; FastCRUD's `.delete()` sets these instead
-    of issuing a `DELETE FROM` when a model supports soft deletion.
+    of issuing a `DELETE FROM` when a model carries them.
 
-    See `PublicUUIDMixin` for why these are `kw_only`. Models whose soft-delete flag
-    needs its own index (rather than being covered by another compound/partial index)
-    should override `is_deleted` locally with `index=True`.
+    The account alone carries it, for its fortnight of grace before the purge; every other
+    model's delete removes the row. `tests/test_hard_delete.py` fails when another joins it.
+    See `PublicUUIDMixin` for why these are `kw_only`.
     """
 
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None, kw_only=True)

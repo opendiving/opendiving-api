@@ -18,17 +18,14 @@ is the one place this module accepts an N+1 on purpose.
 
 **One collection is scoped through the dives rather than by column.** `species` has no
 `user_id` at all - the catalog is global (see `models/species.py`) - so it is loaded by the
-set of species ids this user's live dives actually reference, which is the closest thing to
+set of species ids this user's dives actually reference, which is the closest thing to
 "theirs" that exists. That is why it does not go through `_owned`, and why an export is a
 projection of the catalog rather than a copy of it.
 
-**Scoping is "everything the caller can still see".** The `user_id` filter is absolute,
-and the only other filter is soft-delete liveness on the three tables that still have the
-column - `Dive`, `GearServiceRecord` and `Certification`. Nothing is resurrected: this
-module used to read deleted-but-still-referenced trips, dive sites, gear items and
-schedules back so that a uuid in `logbook.divejson` (an `xs:IDREF` in UDDF) always resolved,
-and those five tables are hard-deleted now, so a dangling reference cannot be created in
-the first place. See `_owned`.
+**Scoping is "everything the caller has".** The `user_id` filter is absolute and the only
+one. Every table read here is hard-deleted, so a uuid in `logbook.divejson` (an `xs:IDREF`
+in UDDF) always resolves: a dangling reference cannot be created in the first place. See
+`_owned`.
 """
 
 import uuid as uuid_pkg
@@ -452,30 +449,13 @@ async def _referenced_species(db: AsyncSession, sightings_by_dive: dict[int, lis
 
 
 async def _owned(db: AsyncSession, model: Any, *, user_id: int, order_by: Any) -> list[Any]:
-    """One user's rows from a table, in a stable order - the live ones, where the table
-    still has a notion of liveness.
+    """One user's rows from a table, in a stable order.
 
-    Three of the tables read through here soft-delete (`Dive`, `GearServiceRecord`,
-    `Certification`); the rest hard-delete, and asking a `Trip` for `is_deleted`
-    would be an `AttributeError` rather than a filter that quietly matches everything. The
-    check is on the model rather than a per-call flag so that a soft-deleting table added
-    to this bundle later is filtered by default: the failure mode of forgetting is a
-    deleted dive appearing in a diver's export, which is the one direction that must not
-    be the accident. `api.dependencies.fetch_owned_or_raise` branches the same way.
-
-    This used to take a `still_referenced` set as well, and resurrect any dead row
-    something else in the export still pointed at - a dive site on its dives, a gear item
-    on its dives and sets, a trip on its dives, a schedule on its records. Without it a
-    uuid in `logbook.divejson` named nothing the file defined, and the UDDF `xs:IDREF` of the
-    same reference produced a document that would not validate. The five tables that
-    needed it are hard-deleted now, so the join row goes with the row it points at and a
-    dangling reference cannot exist to be repaired. See "The row goes, and so does
-    everything pointing at it" in DECISIONS.md.
+    Every table read through here hard-deletes, so the join row goes with the row it points at
+    and a uuid in `logbook.divejson` always names something the file defines. See "The row
+    goes, and so does everything pointing at it" in DECISIONS.md.
     """
-    conditions = [model.user_id == user_id]
-    if hasattr(model, "is_deleted"):
-        conditions.append(model.is_deleted.is_(False))
-    rows = await db.execute(select(model).where(*conditions).order_by(*order_by))
+    rows = await db.execute(select(model).where(model.user_id == user_id).order_by(*order_by))
     return list(rows.scalars().all())
 
 

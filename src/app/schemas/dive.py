@@ -1198,7 +1198,7 @@ class DiveMergeRequest(BaseModel):
 
     @model_validator(mode="after")
     def _different_dives(self) -> Self:
-        """One uuid twice is a request that would soft-delete the dive it just merged into."""
+        """One uuid twice is a request that would delete the dive it just merged into."""
         if len(set(self.dive_uuids)) != len(self.dive_uuids):
             raise ValueError("A dive cannot be merged with itself.")
         return self
@@ -1214,9 +1214,9 @@ class DiveMergeResult(BaseModel):
     removed_dive_uuids: Annotated[
         list[uuid_pkg.UUID],
         Field(
-            description="The dives merged away, in the order they were absorbed. Each is soft-deleted and **not "
-            "recoverable through the API**: its recordings, files, cylinders, sites, gear, species, people, tags "
-            "and notes are now the surviving dive's."
+            description="The dives merged away, in the order they were absorbed. Each is deleted and **not "
+            "recoverable**: its recordings, files, cylinders, sites, gear, species, people, tags and notes are now "
+            "the surviving dive's."
         ),
     ]
 
@@ -1672,10 +1672,3 @@ class DiveUpdateInternal(BaseModel):
         ),
     ]
     updated_at: datetime
-
-
-class DiveDelete(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    is_deleted: bool
-    deleted_at: datetime

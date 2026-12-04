@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import pytest_asyncio
 from botocore.exceptions import ClientError
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session
 from uuid6 import uuid7
@@ -41,6 +42,7 @@ from src.app.models.user import User
 from src.app.schemas.gear_service import ServiceKind, ServiceStatus
 from src.app.services.year_in_review import YEAR_IN_REVIEW_BATCH_SIZE, ReviewedDive, YearInReview
 from tests.conftest import db_available, unique_email
+from tests.conftest import local_session as local_sync_session
 from tests.helpers.fake_s3 import select_s3_backend
 from tests.helpers.generators import (
     create_certification,
@@ -805,20 +807,17 @@ class TestSendRenewalReminders:
         with session_patch, email_patch:
             await send_renewal_reminders({}, today=TODAY)
 
-        # The cards in one executemany by primary key, with no WHERE of its own...
-        card_marks = [params for statement, params in session.update_statements if params is not None]
-        assert card_marks == [
-            [
-                {
-                    "id": 20,
-                    "expiry_notified_stage": "expiring_soon",
-                    "expiry_notified_for": TODAY + timedelta(days=30),
-                },
-                {"id": 21, "expiry_notified_stage": "expired", "expiry_notified_for": TODAY - timedelta(days=1)},
-            ]
+        # Each card and each policy on its own row, by id, so a row gone since the read marks
+        # nothing and the others are marked.
+        marks = [statement.compile().params for statement, _ in session.update_statements]
+        card_marks = [values for values in marks if "expiry_notified_stage" in values]
+        assert [
+            (values["id_1"], values["expiry_notified_stage"], values["expiry_notified_for"]) for values in card_marks
+        ] == [
+            (20, "expiring_soon", TODAY + timedelta(days=30)),
+            (21, "expired", TODAY - timedelta(days=1)),
         ]
-        # ...and each policy on its own row, by id.
-        policy_marks = [statement.compile().params for statement, params in session.update_statements if params is None]
+        policy_marks = [values for values in marks if "notified_stage" in values]
         assert [(values["id_1"], values["notified_stage"], values["notified_for"]) for values in policy_marks] == [
             (40, "expiring_soon", TODAY + timedelta(days=10)),
             (41, "expired", TODAY - timedelta(days=2)),
@@ -852,7 +851,7 @@ class TestSendRenewalReminders:
             result = await send_renewal_reminders({}, today=TODAY)
 
         assert [call.args[0] for call in send.await_args_list] == ["diver@example.com", "other@example.com"]
-        marked = [mark["id"] for _, params in session.update_statements for mark in params]
+        marked = [statement.compile().params["id_1"] for statement, _ in session.update_statements]
         assert marked == [22]
         session.rollback.assert_awaited_once()
         assert "Renewal reminder for user 1 failed" in caplog.text
@@ -893,14 +892,14 @@ class TestSendRenewalReminders:
         assert f"Sent 2 renewal reminder(s) covering 2 subject(s); {len(failures) * 2} failed" in result
 
     @pytest.mark.asyncio
-    async def test_the_queries_exclude_deleted_cards_deleted_accounts_and_the_opted_out(self) -> None:
+    async def test_the_queries_exclude_deleted_accounts_and_the_opted_out(self) -> None:
         session = _RenewalSession([], [])
         session_patch, email_patch = _renewal_patches(session)
         with session_patch, email_patch:
             await send_renewal_reminders({}, today=TODAY)
 
         certifications, policies = session.calls
-        assert "certification.is_deleted IS false" in certifications
+        assert "certification.is_deleted" not in certifications
         for statement in (certifications, policies):
             assert '"user".is_deleted IS false' in statement
             assert '"user".renewal_reminder_emails IS true' in statement
@@ -1075,15 +1074,15 @@ class TestSendYearInReview:
         assert '"user".is_deleted IS false' in statement
         assert '"user".year_in_review_emails IS true' in statement
         assert '"user".year_in_review_sent_for IS NULL OR "user".year_in_review_sent_for <' in statement
-        assert "dive.is_deleted IS false" in statement
+        assert "dive.is_deleted" not in statement
         assert 'ORDER BY "user".created_at, "user".id' in statement
 
 
 @pytest.mark.skipif(not db_available(), reason="No database connection available")
 class TestSendRenewalRemindersAgainstPostgres:
     """The job against a real database, for the reason `TestSendGearServiceDigestsAgainstPostgres`
-    exists: the cards' mark is an ORM bulk UPDATE by primary key, and a mocked session files
-    away a statement Postgres would refuse.
+    exists: a mocked session files away a mark whatever Postgres would make of it, a card
+    deleted since the read among them.
 
     Unscoped, as the cron runs it. `today` is pinned decades back so the window reaches no
     other test's rows, and assertions only ask after the rows seeded here.
@@ -1156,15 +1155,47 @@ class TestSendRenewalRemindersAgainstPostgres:
     ) -> None:
         self._due(db, diver)
         diver.renewal_reminder_emails = False
-        hidden = create_certification(db, other_diver)
-        hidden.expires_on = self.TODAY
-        hidden.is_deleted = True
+        deleted = create_certification(db, other_diver)
+        deleted.expires_on = self.TODAY
+        db.commit()
+        db.execute(delete(Certification).where(Certification.id == deleted.id))
         db.commit()
 
         with patch("src.app.core.worker.functions.send_renewal_reminder_email", new_callable=AsyncMock) as send:
             await send_renewal_reminders({}, today=self.TODAY)
 
         assert {diver.email, other_diver.email}.isdisjoint(call.args[0] for call in send.await_args_list)
+
+    @pytest.mark.asyncio
+    async def test_a_card_deleted_before_its_mark_leaves_the_others_marked_and_the_run_going(
+        self, db: Session, diver: User, other_diver: User
+    ) -> None:
+        """Deleted between the read and the mark - while the email is out - the card marks
+        nothing, and the diver's other card and the next diver's are marked as ever."""
+        kept, gone = create_certification(db, diver), create_certification(db, diver)
+        theirs = create_certification(db, other_diver)
+        for card in (kept, gone, theirs):
+            card.expires_on = self.TODAY + timedelta(days=30)
+        db.commit()
+        gone_id = gone.id
+
+        async def delete_the_card(email: str, lines: Any) -> None:
+            if email == diver.email:
+                with local_sync_session() as other:
+                    other.execute(delete(Certification).where(Certification.id == gone_id))
+                    other.commit()
+
+        with patch(
+            "src.app.core.worker.functions.send_renewal_reminder_email", new=AsyncMock(side_effect=delete_the_card)
+        ) as send:
+            result = await send_renewal_reminders({}, today=self.TODAY)
+
+        assert {diver.email, other_diver.email} <= {call.args[0] for call in send.await_args_list}
+        for card in (kept, theirs):
+            db.refresh(card)
+            assert card.expiry_notified_stage == "expiring_soon", card.id
+        assert db.execute(select(Certification.id).where(Certification.id == gone_id)).first() is None
+        assert "0 failed" in result
 
 
 @pytest.mark.skipif(not db_available(), reason="No database connection available")
@@ -1207,7 +1238,9 @@ class TestSendYearInReviewAgainstPostgres:
         )
         # 03:00 on 1 January of the next year in Bangkok, stored in this one: not this year's.
         self._dive(db, diver, datetime(self.YEAR, 12, 31, 20, 0, tzinfo=UTC), utc_offset_minutes=420, max_depth=40.0)
-        self._dive(db, diver, datetime(self.YEAR, 7, 1, 9, 0, tzinfo=UTC), max_depth=50.0, is_deleted=True)
+        deleted = self._dive(db, diver, datetime(self.YEAR, 7, 1, 9, 0, tzinfo=UTC), max_depth=50.0)
+        db.execute(delete(Dive).where(Dive.id == deleted.id))
+        db.commit()
 
         send = await self._run()
 

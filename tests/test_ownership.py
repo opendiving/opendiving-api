@@ -48,23 +48,15 @@ class _Row(BaseModel):
     user_id: int
 
 
-class _SoftDeletingModel:
-    """Stands in for `Certification`, the last model routed through `fetch_owned_or_raise`
-    that still carries the column."""
-
-    is_deleted = False
-
-
 class _HardDeletingModel:
-    """Stands in for `Trip`/`DiveSite`/`GearItem`/`GearSet`."""
+    """Stands in for every model routed through `fetch_owned_or_raise`."""
 
 
-def _crud(row: _Row | None, *, model: type = _SoftDeletingModel) -> Any:
+def _crud(row: _Row | None, *, model: type = _HardDeletingModel) -> Any:
     """A stubbed FastCRUD.
 
     `model` is set explicitly rather than left to `AsyncMock`'s auto-attribute, which
-    answers `hasattr` for anything and would make the liveness-filter tests below pass
-    whichever branch ran.
+    answers `hasattr` for anything.
     """
     crud = AsyncMock()
     crud.model = model
@@ -170,29 +162,12 @@ class TestFetchOwnedOrRaise:
         assert "belongs to user_id 8, caller is user_id 7" in wrong_owner.getMessage()
 
     @pytest.mark.asyncio
-    async def test_soft_deleted_rows_are_excluded_by_default(self):
-        crud = _crud(_Row(id=1, user_id=7))
-
-        await fetch_owned_or_raise(
-            db=AsyncMock(),
-            crud=crud,
-            uuid=uuid_pkg.uuid4(),
-            current_user=CALLER,
-            schema=_Row,
-            not_found_message="Thing not found",
-        )
-
-        assert crud.get.await_args.kwargs["is_deleted"] is False
-
-    @pytest.mark.asyncio
-    async def test_a_hard_deleting_model_is_never_filtered(self):
-        """The filter has to be conditional rather than unconditional, and this is what
-        that costs if it is not: FastCRUD's `get_model_column` raises `ValueError` for a
-        column the model lacks instead of ignoring it, so an unconditional
-        `is_deleted=False` would turn every `GET`/`PATCH`/`DELETE` on a trip, dive site,
-        gear item or gear set into a 500.
+    async def test_no_liveness_filter_is_asked_for(self):
+        """Every model routed through here hard-deletes, and FastCRUD's `get_model_column`
+        raises `ValueError` for a column the model lacks instead of ignoring it, so an
+        `is_deleted=False` here would turn every `GET`/`PATCH`/`DELETE` into a 500.
         """
-        crud = _crud(_Row(id=1, user_id=7), model=_HardDeletingModel)
+        crud = _crud(_Row(id=1, user_id=7))
 
         await fetch_owned_or_raise(
             db=AsyncMock(),

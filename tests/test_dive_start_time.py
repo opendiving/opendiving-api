@@ -286,6 +286,7 @@ class TestAnUpdateMayPreserveButNotRemove:
             seen["update_data"] = object
 
         monkeypatch.setattr(dives_module, "_get_owned_dive", AsyncMock(return_value=db_dive))
+        monkeypatch.setattr(dives_module, "_hold_dive", AsyncMock())
         monkeypatch.setattr(dives_module.crud_dives, "update", fake_update)
         monkeypatch.setattr(dives_module, "recalculate_dive_stats", AsyncMock())
         monkeypatch.setattr(dives_module, "recalculate_gear_dive_counts", AsyncMock())

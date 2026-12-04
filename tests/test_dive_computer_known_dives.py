@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import event, select, update
+from sqlalchemy import delete, event, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -21,6 +21,7 @@ from src.app.api.v1.dive_computers import read_dive_computer_known_dives
 from src.app.api.v1.dives import _cached_read_dive
 from src.app.models.dive import Dive
 from src.app.models.dive_file import DiveFile
+from src.app.models.dive_merged_uuid import DiveMergedUuid
 from src.app.models.dive_profile import DiveProfile
 from src.app.models.dive_recording import DiveRecording
 from src.app.models.user import User
@@ -61,6 +62,12 @@ def merging(monkeypatch: pytest.MonkeyPatch) -> None:
     ):
         monkeypatch.setattr(dives_module, name, AsyncMock())
     monkeypatch.setattr(dives_module, "_cached_read_dive", _cached_read_dive.__wrapped__)  # type: ignore[attr-defined]
+
+
+def _merged_into(db: Session, dive: Dive, into: Dive) -> None:
+    """What a merge leaves of `dive`: its uuid naming `into`, and no row. Does not commit."""
+    db.execute(insert(DiveMergedUuid).values(uuid=dive.uuid, dive_id=into.id))
+    db.execute(delete(Dive).where(Dive.id == dive.id))
 
 
 def _recorded(db: Session, user: User, serial: str | None, start: datetime | None, offset: int | None = None) -> Dive:
@@ -251,10 +258,11 @@ class TestTheDivesUuid:
     ) -> None:
         diver = create_user(db)
         gone = _recorded(db, diver, PERDIX, WALL_CLOCK)
-        db.execute(update(Dive).where(Dive.id == gone.id).values(is_deleted=True))
+        uuid = gone.uuid
+        db.execute(delete(Dive).where(Dive.id == gone.id))
         db.commit()
 
-        assert await _known(async_db, diver, _listing(PERDIX, (gone.uuid, "2026-10-26T15:03:23"))) == []
+        assert await _known(async_db, diver, _listing(PERDIX, (uuid, "2026-10-26T15:03:23"))) == []
 
     @pytest.mark.asyncio
     async def test_a_dive_merged_into_another_holds_its_uuid_for_the_dive_it_joined_in_as_many_queries(
@@ -265,11 +273,12 @@ class TestTheDivesUuid:
         diver = create_user(db)
         survivor, middle, latest = create_dive(db, diver), create_dive(db, diver), create_dive(db, diver)
         gone, merged_into_gone = create_dive(db, diver), create_dive(db, diver)
-        for dive, into in ((middle, survivor), (latest, middle), (merged_into_gone, gone)):
-            db.execute(update(Dive).where(Dive.id == dive.id).values(is_deleted=True, merged_into_id=into.id))
-        db.execute(update(Dive).where(Dive.id == gone.id).values(is_deleted=True))
-        db.commit()
         listed = [(dive.uuid, "2001-01-01T00:00:00") for dive in (latest, middle, merged_into_gone)]
+        latest_uuid, middle_uuid, survivor_uuid = latest.uuid, middle.uuid, survivor.uuid
+        for dive, into in ((middle, survivor), (latest, survivor), (merged_into_gone, gone)):
+            _merged_into(db, dive, into)
+        db.execute(delete(Dive).where(Dive.id == gone.id))
+        db.commit()
         statements: list[str] = []
 
         def record(*args: Any) -> None:
@@ -286,7 +295,7 @@ class TestTheDivesUuid:
         finally:
             event.remove(engine, "before_cursor_execute", record)
 
-        assert known == [(latest.uuid, survivor.uuid), (middle.uuid, survivor.uuid)]
+        assert known == [(latest_uuid, survivor_uuid), (middle_uuid, survivor_uuid)]
         assert len(statements) == for_one
 
     @pytest.mark.asyncio
@@ -434,7 +443,8 @@ class TestTheOriginal:
         survivor = _recorded(db, diver, OCEAN, INSTANT, 180)
         _file(db, _recording_of(db, survivor), LIBDIVECOMPUTER)
         merged_away = create_dive(db, diver)
-        db.execute(update(Dive).where(Dive.id == merged_away.id).values(is_deleted=True, merged_into_id=survivor.id))
+        merged_away_uuid = merged_away.uuid
+        _merged_into(db, merged_away, survivor)
         db.commit()
         bare = _recorded(db, diver, OCEAN, INSTANT + timedelta(days=1), 180)
         elsewhere = _recorded(db, diver, PERDIX, INSTANT + timedelta(days=2), 180)
@@ -444,7 +454,7 @@ class TestTheOriginal:
             request=Mock(),
             listing=_listing(
                 OCEAN,
-                (merged_away.uuid, "2001-01-01T00:00:00"),
+                (merged_away_uuid, "2001-01-01T00:00:00"),
                 (bare.uuid, "2001-01-01T00:00:00"),
                 (elsewhere.uuid, "2001-01-01T00:00:00"),
             ),
@@ -453,7 +463,7 @@ class TestTheOriginal:
         )
 
         assert [(row.uuid, row.dive_uuid, row.has_original) for row in rows] == [
-            (merged_away.uuid, survivor.uuid, True),
+            (merged_away_uuid, survivor.uuid, True),
             (bare.uuid, bare.uuid, False),
             (elsewhere.uuid, elsewhere.uuid, False),
         ]

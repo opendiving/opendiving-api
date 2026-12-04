@@ -86,7 +86,7 @@ def register_admin_views(admin: CRUDAdmin) -> None:
         model=Dive,
         create_schema=DiveCreateInternal,
         update_schema=DiveUpdateInternal,
-        allowed_actions={"view", "create", "update", "delete"},
+        allowed_actions={"view", "create", "update"},
     )
 
     admin.add_view(
@@ -127,16 +127,15 @@ def register_admin_views(admin: CRUDAdmin) -> None:
         allowed_actions={"view"},
     )
 
-    # `DiveSite`, `Trip`, `Course`, `Contact`, `Person`, `Tag`, `GearItem`, `GearSet`,
-    # `GearServiceSchedule`, `DiveFormPreset` and `DiveDraft` are registered without `"delete"`,
-    # and that is not squeamishness about a superuser having the power. FastCRUD's `delete`
-    # branches on whether the model carries `is_deleted`, and since they hard-delete it takes
-    # the `DELETE FROM` branch - so the button that
-    # used to flag one row now destroys the row, its schedules, its service records and
-    # every join row pointing at it, through the FK cascades. It would do that with **no
-    # cache invalidation**: that lives on the API routes (`services/cache_invalidation.py`)
-    # and nowhere else, so Redis would go on serving the deleted rows for the rest of the
-    # TTL. Delete through the API. `view` and `update` are unaffected, and so is `create`, but for
+    # `Dive`, `DiveSite`, `Trip`, `Course`, `Contact`, `Person`, `Tag`, `GearItem`, `GearSet`,
+    # `GearServiceSchedule`, `GearServiceRecord`, `Certification`, `DiveFormPreset` and
+    # `DiveDraft` are registered without `"delete"`, and that is not squeamishness about a
+    # superuser having the power. Each hard-deletes, so the button destroys the row and every
+    # row pointing at it, through the FK cascades. It would do that with **no stored file
+    # unlinked, no schedule or figure recalculated and no cache invalidation**: those live on
+    # the API routes and nowhere else, so the files would stay on the volume, the figures
+    # would count the row, and Redis would go on serving it for the rest of the TTL. Delete
+    # through the API. `view` and `update` are unaffected, and so is `create`, but for
     # `DiveSite`: a site is written with its owner's `saved_site` row, which this form has no way
     # to add, and one without it is on nobody's list.
     admin.add_view(
@@ -290,7 +289,7 @@ def register_admin_views(admin: CRUDAdmin) -> None:
         model=GearServiceRecord,
         create_schema=GearServiceRecordCreateInternal,
         update_schema=GearServiceRecordUpdate,
-        allowed_actions={"view", "create", "update", "delete"},
+        allowed_actions={"view", "create", "update"},
     )
 
     admin.add_view(
@@ -318,7 +317,7 @@ def register_admin_views(admin: CRUDAdmin) -> None:
         model=Certification,
         create_schema=CertificationCreateInternal,
         update_schema=CertificationUpdate,
-        allowed_actions={"view", "create", "update", "delete"},
+        allowed_actions={"view", "create", "update"},
     )
 
     # `CertificationFile` is deliberately *not* registered. There is no create/update form
@@ -326,10 +325,3 @@ def register_admin_views(admin: CRUDAdmin) -> None:
     # `storage_key` naming a file on the volume - a panel that let you edit that key would
     # be a panel that lets you point a row at somebody else's card. Card files are managed
     # through `PUT`/`DELETE /certification/{uuid}/file/{side}` instead.
-    #
-    # Two gaps worth knowing when deleting a `Certification` from here. A *soft* delete
-    # leaves its file rows behind entirely: only the API's `erase_certification` removes
-    # them, because an application-level `is_deleted` never fires the FK cascade. A *hard*
-    # delete does fire the cascade, which takes the rows and leaves their files on the
-    # volume with nothing referencing them - reclaimed by
-    # `src/scripts/sweep_orphaned_files.py`, and one of the reasons that script exists.

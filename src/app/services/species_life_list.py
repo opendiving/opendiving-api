@@ -46,15 +46,11 @@ from .species_service import MAX_RESULTS, WORMS_ATTRIBUTION, search_species
 def _sighting_join(statement: Any, *, user_id: int) -> Any:
     """Narrow a `species`-rooted statement to the taxa this diver has actually logged.
 
-    **`dive_species` carries no liveness of its own**, and its `dive_id` cascade is *dormant*:
-    dives are soft-deleted, so no `DELETE FROM dive` is ever issued and a deleted dive's join
-    rows outlive it. Every read here therefore has to reach through to `Dive.is_deleted`,
-    exactly as `recalculate_dive_stats` does. The failure direction is what makes it worth a
-    shared helper rather than two copies - forgetting it shows a diver dives they deleted, and
-    it does so quietly.
+    `dive_species` carries no owner of its own, so the diver is read through the dive, as
+    `recalculate_dive_stats` does; a deleted dive's rows go with it, by the cascade.
     """
     return statement.join(DiveSpecies, DiveSpecies.species_id == Species.id).join(
-        Dive, (Dive.id == DiveSpecies.dive_id) & (Dive.user_id == user_id) & (Dive.is_deleted.is_(False))
+        Dive, (Dive.id == DiveSpecies.dive_id) & (Dive.user_id == user_id)
     )
 
 
@@ -139,8 +135,7 @@ async def species_life_list(
     **The total is `COUNT(DISTINCT species)` over the same join, which is what makes it equal
     the dashboard's `species_seen` tile** - that stat is the same count computed on the write
     path by `recalculate_dive_stats`. The two agreeing for any diver is the cheapest
-    end-to-end check this feature has, and it only holds because both reach through to
-    `Dive.is_deleted`.
+    end-to-end check this feature has, and it holds because both count over the same dives.
 
     **The two dates come back in the offset the diver logged those dives in**, which takes more
     than a `min()`/`max()` - see `offset_of_the`. Ordering is by the UTC instant either way:

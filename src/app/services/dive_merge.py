@@ -9,11 +9,11 @@ runs cut at different places. Logbook import refuses to fold them by design (one
 of one dive is the case the strict gate deliberately never admits). Merging is the diver saying
 *these are one*, which is the one thing no gate can decide from the data.
 
-**The earliest dive survives and every other is soft-deleted**, after everything on it moves.
-Nothing here is undone: no read finds an absorbed dive again, and a diver who merges the wrong ones
-has to rebuild them by hand. That is the same bargain `DELETE /dive/{uuid}` already offers, and the
-route says so. Each absorbed row keeps its uuid and names the dive it joined (`merged_into_id`), so
-to an import and to the dive-computer list that uuid is the merged dive.
+**The earliest dive survives and every other is deleted**, after everything on it moves. Nothing
+here is undone: an absorbed dive is gone, and a diver who merges the wrong ones has to rebuild them
+by hand. That is the same bargain `DELETE /dive/{uuid}` already offers, and the route says so. Each
+absorbed dive's uuid, and every uuid merged into it before, is written to `dive_merged_uuid` against
+the surviving dive, so to an import and to the dive-computer list that uuid is the merged dive.
 
 **Each recording that arrives folds or is appended, and the device test picks.** A computer's
 records fold into the surviving dive's recording of that computer - each record's samples offset
@@ -35,17 +35,17 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from ..core.schemas import NOTES_MAX_LENGTH
 from ..crud.crud_dive_mixtures import get_mixtures_for_dive, replace_mixtures_for_dive, vessel_ids_for_dive
-from ..crud.crud_dives import crud_dives
 from ..models.dive import Dive
 from ..models.dive_dive_site import DiveDiveSite
 from ..models.dive_file import DiveFile
 from ..models.dive_gear_item import DiveGearItem
+from ..models.dive_merged_uuid import DiveMergedUuid
 from ..models.dive_person import DivePerson
 from ..models.dive_profile import DiveProfile
 from ..models.dive_recording import DiveRecording
@@ -303,8 +303,8 @@ async def merge_dives(db: AsyncSession, dives: Sequence[DiveReadInternal]) -> Me
     """Fold several of one diver's dives into one. Does **not** commit - the caller owns that, and
     rolls back on a refusal, since the cylinders are rewritten before the last check runs.
 
-    Every dive must already have been resolved as the caller's own; nothing here re-checks
-    ownership, on `store_recording_file`'s terms.
+    Every dive must already have been resolved as the caller's own and held for its delete
+    (`hold_row`); nothing here re-checks either, on `store_recording_file`'s terms.
 
     Raises `DiveNotMergeableError` when any dive was entered by hand - a dive with no recording has
     nothing this could fold, and Subsurface refuses the same pair in `likely_same` - or when the
@@ -368,11 +368,13 @@ async def merge_dives(db: AsyncSession, dives: Sequence[DiveReadInternal]) -> Me
     # dive stays where the files give none.
     await derive_dive_fixes(db, dive_id=survivor.id, clear=False)
 
-    # Each absorbed row keeps its uuid and names the dive it became part of, which is what an
-    # import and the dive-computer list resolve that uuid to; every read still finds it deleted.
-    for dive in absorbed:
-        await db.execute(update(Dive).where(Dive.id == dive.id).values(merged_into_id=survivor.id))
-        await crud_dives.delete(db=db, uuid=dive.uuid, commit=False)
+    # Each absorbed dive's uuid, and every uuid merged into it before, now names the surviving
+    # dive, written in the transaction that deletes the absorbed row so no uuid is ever both a
+    # dive's and a merged one. Its collided link rows, cylinders and conditions row go with it.
+    absorbed_ids = [dive.id for dive in absorbed]
+    await db.execute(update(DiveMergedUuid).where(DiveMergedUuid.dive_id.in_(absorbed_ids)).values(dive_id=survivor.id))
+    await db.execute(insert(DiveMergedUuid).values([{"uuid": dive.uuid, "dive_id": survivor.id} for dive in absorbed]))
+    await db.execute(delete(Dive).where(Dive.id.in_(absorbed_ids)))
 
     return MergedDives(
         survivor_id=survivor.id, survivor_uuid=survivor.uuid, removed_uuids=tuple(dive.uuid for dive in absorbed)

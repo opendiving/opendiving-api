@@ -84,8 +84,8 @@ class Course(Base, PublicUUIDMixin, TimestampMixin):
             # precedent. A fresh table gets it for free.
             CheckConstraint("end_date >= start_date", name="ck_course_date_range"),
             # Serves `_cached_read_courses` (`GET /courses`): `WHERE user_id = ... ORDER BY
-            # start_date DESC NULLS LAST`. `certification`'s ordering index without the
-            # partial `WHERE`, since courses have no `is_deleted`. The null placement is
+            # start_date DESC NULLS LAST`. `certification`'s ordering index
+            # over `start_date`. The null placement is
             # load-bearing on both sides: an index built `NULLS LAST` cannot serve a query
             # that asks for the default `NULLS FIRST`, so the reader spells its own out -
             # see `_LIST_ORDER` in `crud_courses`. The reader's trailing `uuid` tiebreak is

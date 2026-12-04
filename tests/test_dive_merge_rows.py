@@ -4,8 +4,8 @@ the surviving dive comes out claiming.
 `test_dive_merge.py` pins the arithmetic, which is pure. This pins the writes, and every one
 of them needs a real database to be true at all: the ordinal's unique index as recordings
 move between dives, the `ON DELETE CASCADE` that takes a folded recording's profile with it,
-the `(dive_id, x_id)` uniqueness that decides which links can move, and the soft delete on
-the dive that goes.
+the `(dive_id, x_id)` uniqueness that decides which links can move, and the delete of the
+dive that goes with the uuid it leaves behind.
 
 Same skip-if-unreachable guard and same write-real-rows-and-leave-them convention as
 `test_dive_recordings_rows.py`; see the note there.
@@ -25,13 +25,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from src.app.api.v1 import dives as dives_module
-from src.app.api.v1.dives import _cached_read_dive, merge_dives
+from src.app.api.v1.dives import _cached_read_dive, erase_dive, merge_dives
 from src.app.core.exceptions.http_exceptions import NotFoundException, UnprocessableEntityException
 from src.app.core.security import create_dive_file_token
 from src.app.models.dive import Dive
 from src.app.models.dive_dive_site import DiveDiveSite
 from src.app.models.dive_file import DiveFile
 from src.app.models.dive_gear_item import DiveGearItem
+from src.app.models.dive_merged_uuid import DiveMergedUuid
 from src.app.models.dive_mixture import DiveMixture
 from src.app.models.dive_person import DivePerson
 from src.app.models.dive_profile import DiveProfile
@@ -44,7 +45,7 @@ from src.app.schemas.dive import DiveMergeRequest
 from src.app.services import blob_store
 from src.app.services.dive_files import store_recording_file
 from src.app.services.dive_profiles import MERGE_PARSER_KEY, load_stored_profile
-from src.app.services.fold_backfill import backfill_folds
+from src.app.services.merged_dives import resolve_merges
 from src.app.services.recording_shape import in_water_of
 from tests.conftest import db_available
 from tests.helpers.dive_files import suunto_json
@@ -194,11 +195,22 @@ async def _profile(db: AsyncSession, recording_id: int) -> Any:
 async def _row(db: AsyncSession, dive: Dive) -> Any:
     return (
         await db.execute(
-            select(Dive.submerged_time, Dive.avg_depth, Dive.max_depth, Dive.notes, Dive.is_deleted).where(
-                Dive.id == dive.id
-            )
+            select(Dive.submerged_time, Dive.avg_depth, Dive.max_depth, Dive.notes).where(Dive.id == dive.id)
         )
     ).one()
+
+
+async def _exists(db: AsyncSession, dive: Dive) -> bool:
+    return (await db.execute(select(Dive.id).where(Dive.id == dive.id))).one_or_none() is not None
+
+
+async def _merged_uuids(db: AsyncSession, diver: User) -> dict[uuid_pkg.UUID, int]:
+    rows = await db.execute(
+        select(DiveMergedUuid.uuid, DiveMergedUuid.dive_id)
+        .join(Dive, Dive.id == DiveMergedUuid.dive_id)
+        .where(Dive.user_id == diver.id)
+    )
+    return {row.uuid: row.dive_id for row in rows}
 
 
 async def _two_halves(
@@ -499,15 +511,16 @@ class TestOneComputersTwoRecordsFoldIntoOne:
         assert (await _row(async_db, first)).submerged_time == 180 + 2940
 
     @pytest.mark.asyncio
-    async def test_the_later_dive_is_soft_deleted(
+    async def test_the_later_dive_is_gone_and_its_uuid_names_the_first(
         self, volume: Any, merging: None, async_db: AsyncSession, db: Session, diver: User
     ) -> None:
         first, second = await _two_halves(async_db, db, diver)
 
         await _merge(async_db, diver, first, second)
 
-        assert (await _row(async_db, second)).is_deleted is True
+        assert await _exists(async_db, second) is False
         assert await _recordings(async_db, second) == []
+        assert await _merged_uuids(async_db, diver) == {second.uuid: first.id}
 
     @pytest.mark.asyncio
     async def test_naming_the_two_dives_the_other_way_round_merges_the_same_way(
@@ -624,7 +637,7 @@ class TestWhatTheMergeRefuses:
         with pytest.raises(UnprocessableEntityException):
             await _merge(async_db, diver, recorded, by_hand)
 
-        assert (await _row(async_db, by_hand)).is_deleted is False
+        assert await _exists(async_db, by_hand) is True
         assert len(await _recordings(async_db, recorded)) == 1
 
     @pytest.mark.asyncio
@@ -683,8 +696,8 @@ class TestWhatTheMergeRefuses:
         assert row.avg_depth is not None and row.avg_depth <= row.max_depth == 19.04
 
     def test_merging_a_dive_with_itself_is_refused_by_the_schema(self) -> None:
-        """Before the route is entered at all: one uuid twice would soft-delete the dive it
-        had just merged into."""
+        """Before the route is entered at all: one uuid twice would delete the dive it had
+        just merged into."""
         one = uuid_pkg.uuid4()
 
         with pytest.raises(ValueError, match="cannot be merged with itself"):
@@ -939,7 +952,7 @@ class TestWhatElseMoves:
         self, volume: Any, merging: None, async_db: AsyncSession, db: Session, diver: User
     ) -> None:
         """A vessel picked on the absorbed half reaches the survivor's paired tank, which has
-        none - otherwise the absorbed half's soft-delete would take the dive off its count."""
+        none - otherwise the absorbed half's delete would take the dive off its count."""
         first, second = await _two_halves(async_db, db, diver)
         vessel = self._vessel(db, diver)
         db.add_all(
@@ -1336,175 +1349,6 @@ class TestASideBySideMergesFixes:
         assert await _fixes(async_db, first) == (ENTRY_SECOND, EXIT_SECOND)
 
 
-class TestBackfillingAFoldMergedBefore:
-    """A fold merged under the fill-only rule, stood in for by merging under the current one and
-    putting back what the old rule left: the first half's end values."""
-
-    async def _merged_the_old_way(self, async_db: AsyncSession, db: Session, diver: User) -> tuple[Dive, int]:
-        first, second = await _two_halves(async_db, db, diver, cns_ends=(5.0, 11.0))
-        await _set_fixes(async_db, first, ENTRY_FIRST, EXIT_FIRST)
-        await _set_fixes(async_db, second, ENTRY_SECOND, EXIT_SECOND)
-        db.add_all(
-            [
-                DiveMixture(
-                    dive_id=first.id, gas_number=0, oxygen=21.0, helium=0.0, start_pressure=200.0, end_pressure=120.0
-                ),
-                DiveMixture(
-                    dive_id=second.id, gas_number=0, oxygen=21.0, helium=0.0, start_pressure=120.0, end_pressure=50.0
-                ),
-            ]
-        )
-        db.commit()
-        await _merge(async_db, diver, first, second)
-
-        [recording] = await _recordings(async_db, first)
-        await async_db.execute(update(DiveRecording).where(DiveRecording.id == recording.id).values(cns_end=5.0))
-        await async_db.execute(update(DiveMixture).where(DiveMixture.dive_id == first.id).values(end_pressure=120.0))
-        await _set_fixes(async_db, first, ENTRY_FIRST, EXIT_FIRST)
-        return first, recording.id
-
-    @staticmethod
-    async def _state(async_db: AsyncSession, dive: Dive, recording_id: int) -> tuple[Any, ...]:
-        cns_end = (
-            await async_db.execute(select(DiveRecording.cns_end).where(DiveRecording.id == recording_id))
-        ).scalar_one()
-        pressures = (
-            await async_db.execute(
-                select(DiveMixture.start_pressure, DiveMixture.end_pressure).where(DiveMixture.dive_id == dive.id)
-            )
-        ).one()
-        return cns_end, tuple(pressures), await _fixes(async_db, dive)
-
-    @pytest.mark.asyncio
-    async def test_it_ends_the_dive_on_the_later_records_values(
-        self,
-        volume: Any,
-        merging: None,
-        monkeypatch: pytest.MonkeyPatch,
-        async_db: AsyncSession,
-        db: Session,
-        diver: User,
-    ) -> None:
-        monkeypatch.setattr("src.app.services.fold_backfill.invalidate_dive_caches", AsyncMock())
-        dive, recording_id = await self._merged_the_old_way(async_db, db, diver)
-
-        report = await backfill_folds(async_db, user_id=diver.id)
-
-        assert (report.examined, report.dives_updated, report.absorbed_not_found) == (1, 1, 0)
-        # The fixes are not the replay's: they are the files', as any merge now leaves them.
-        assert await self._state(async_db, dive, recording_id) == (11.0, (200.0, 50.0), (ENTRY_FIRST, EXIT_FIRST))
-
-    @pytest.mark.asyncio
-    async def test_a_dry_run_lists_the_changes_and_writes_none(
-        self, volume: Any, merging: None, async_db: AsyncSession, db: Session, diver: User
-    ) -> None:
-        dive, recording_id = await self._merged_the_old_way(async_db, db, diver)
-
-        report = await backfill_folds(async_db, user_id=diver.id, dry_run=True)
-
-        assert len(report.changes) == 2
-        assert await self._state(async_db, dive, recording_id) == (5.0, (200.0, 120.0), (ENTRY_FIRST, EXIT_FIRST))
-
-    @pytest.mark.asyncio
-    async def test_a_second_run_changes_nothing(
-        self,
-        volume: Any,
-        merging: None,
-        monkeypatch: pytest.MonkeyPatch,
-        async_db: AsyncSession,
-        db: Session,
-        diver: User,
-    ) -> None:
-        monkeypatch.setattr("src.app.services.fold_backfill.invalidate_dive_caches", AsyncMock())
-        await self._merged_the_old_way(async_db, db, diver)
-        await backfill_folds(async_db, user_id=diver.id)
-
-        report = await backfill_folds(async_db, user_id=diver.id)
-
-        assert (report.examined, report.dives_updated, report.changes) == (1, 0, [])
-
-    @pytest.mark.asyncio
-    async def test_a_fold_a_later_merge_moved_onto_another_computers_dive_leaves_that_dives_tanks(
-        self,
-        volume: Any,
-        merging: None,
-        monkeypatch: pytest.MonkeyPatch,
-        async_db: AsyncSession,
-        db: Session,
-        diver: User,
-    ) -> None:
-        """Side by side, the surviving dive's tanks are its own computer's account and only
-        fill; the fold's absorbed dive is no evidence about them."""
-        monkeypatch.setattr("src.app.services.fold_backfill.invalidate_dive_caches", AsyncMock())
-        folded, recording_id = await self._merged_the_old_way(async_db, db, diver)
-        # The first merge a day back, so the second merge's deletion is outside its window.
-        day = timedelta(days=1)
-        await async_db.execute(
-            update(DiveProfile)
-            .where(DiveProfile.recording_id == recording_id)
-            .values(created_at=DiveProfile.created_at - day)
-        )
-        await async_db.execute(
-            update(Dive)
-            .where(Dive.user_id == diver.id, Dive.is_deleted.is_(True))
-            .values(deleted_at=Dive.deleted_at - day)
-        )
-        await async_db.commit()
-        other = _dive_at(db, diver, datetime(2026, 9, 8, 12, 17, 0, tzinfo=UTC), number=213)
-        await _attach(
-            async_db,
-            diver,
-            other,
-            _export(start="2026-09-08T15:17:00.000+03:00", serial="999999999999", samples=_samples(3)),
-            filename="other.json",
-        )
-        db.add(
-            DiveMixture(
-                dive_id=other.id, gas_number=0, oxygen=21.0, helium=0.0, start_pressure=210.0, end_pressure=60.0
-            )
-        )
-        db.commit()
-        await _merge(async_db, diver, other, folded)
-
-        report = await backfill_folds(async_db, user_id=diver.id)
-
-        assert (report.examined, report.absorbed_not_found, report.beside_another_recording) == (1, 0, 1)
-        pressures = (
-            await async_db.execute(
-                select(DiveMixture.start_pressure, DiveMixture.end_pressure).where(DiveMixture.dive_id == other.id)
-            )
-        ).all()
-        assert [tuple(row) for row in pressures] == [(210.0, 60.0)]
-        cns_end = (
-            await async_db.execute(select(DiveRecording.cns_end).where(DiveRecording.id == recording_id))
-        ).scalar_one()
-        assert cns_end == 11.0
-
-    @pytest.mark.asyncio
-    async def test_a_fold_whose_absorbed_dive_is_ambiguous_still_has_its_readouts_repaired(
-        self,
-        volume: Any,
-        merging: None,
-        monkeypatch: pytest.MonkeyPatch,
-        async_db: AsyncSession,
-        db: Session,
-        diver: User,
-    ) -> None:
-        """Another dive deleted in the same minute could be either; the cylinders, which only the
-        absorbed dive holds, are left rather than guessed."""
-        monkeypatch.setattr("src.app.services.fold_backfill.invalidate_dive_caches", AsyncMock())
-        dive, recording_id = await self._merged_the_old_way(async_db, db, diver)
-        other = _dive_at(db, diver, datetime(2026, 9, 1, 9, 0, tzinfo=UTC), number=99)
-        other.is_deleted = True
-        other.deleted_at = datetime.now(UTC)
-        db.commit()
-
-        report = await backfill_folds(async_db, user_id=diver.id)
-
-        assert report.absorbed_not_found == 1
-        assert await self._state(async_db, dive, recording_id) == (11.0, (200.0, 120.0), (ENTRY_FIRST, EXIT_FIRST))
-
-
 class TestTheDivesOwnStartIsLeftAlone:
     @pytest.mark.asyncio
     async def test_the_surviving_dive_keeps_the_start_the_diver_logged(
@@ -1675,7 +1519,7 @@ class TestManyRecordsOfOneComputer:
         assert sorted(row.original_filename for row in files) == [f"{P_SERIAL}-{index}.json" for index in range(count)]
         assert all(row.dive_id == first.id and (volume / row.storage_key).exists() for row in files)
         for dive in dives[1:]:
-            assert (await _row(async_db, dive)).is_deleted is True
+            assert await _exists(async_db, dive) is False
 
     @pytest.mark.asyncio
     async def test_one_request_and_a_pair_at_a_time_hold_the_same_samples(
@@ -1750,7 +1594,7 @@ class TestManyRecordsOfOneComputer:
             await _merge(async_db, diver, *dives, by_hand)
 
         for dive in (*dives, by_hand):
-            assert (await _row(async_db, dive)).is_deleted is False
+            assert await _exists(async_db, dive) is True
         for dive in dives:
             [recording] = await _recordings(async_db, dive)
             assert (await _profile(async_db, recording.id)).parser_key != MERGE_PARSER_KEY
@@ -1883,3 +1727,74 @@ class TestTheRequestsBounds:
 
         with pytest.raises(ValueError, match="at most 100"):
             DiveMergeRequest(dive_uuids=[uuid_pkg.uuid4() for _ in range(101)])
+
+
+class TestTheUuidsAMergeLeaves:
+    """Where a merged-away dive's uuid stands once its row is gone (`dive_merged_uuid`)."""
+
+    @pytest.mark.asyncio
+    async def test_it_resolves_to_the_surviving_dive_for_its_owner_and_nobody_else(
+        self, volume: Any, merging: None, async_db: AsyncSession, db: Session, diver: User
+    ) -> None:
+        first, second = await _two_halves(async_db, db, diver)
+        uuids = {first.uuid, second.uuid}
+        await _merge(async_db, diver, first, second)
+
+        mine = await resolve_merges(async_db, user_id=diver.id, uuids=uuids)
+        theirs = await resolve_merges(async_db, user_id=create_user(db).id, uuids=uuids)
+
+        assert {uuid: target.id for uuid, target in mine.items()} == dict.fromkeys(uuids, first.id)
+        assert theirs == {}
+
+    @pytest.mark.asyncio
+    async def test_merging_a_dive_that_absorbed_others_carries_their_uuids_on(
+        self, volume: Any, merging: None, async_db: AsyncSession, db: Session, diver: User
+    ) -> None:
+        """No chain to walk: each uuid is one lookup from the dive that holds it now."""
+        dives = [dive for dive, _ in await _session(async_db, db, diver, SESSION[:3])]
+        (first, first_id), (second, _), (third, _) = [(dive.uuid, dive.id) for dive in dives]
+        await _merge(async_db, diver, dives[1], dives[2])
+
+        await _merge(async_db, diver, dives[0], dives[1])
+
+        assert await _merged_uuids(async_db, diver) == {second: first_id, third: first_id}
+        assert first in (await resolve_merges(async_db, user_id=diver.id, uuids={first}))
+
+    @pytest.mark.asyncio
+    async def test_deleting_the_merged_dive_forgets_every_uuid_merged_into_it(
+        self, volume: Any, merging: None, async_db: AsyncSession, db: Session, diver: User
+    ) -> None:
+        first, second = await _two_halves(async_db, db, diver)
+        uuids = {first.uuid, second.uuid}
+        await _merge(async_db, diver, first, second)
+
+        await erase_dive(
+            request=Mock(), uuid=first.uuid, current_user={"id": diver.id, "uuid": diver.uuid}, db=async_db
+        )
+
+        assert await _merged_uuids(async_db, diver) == {}
+        assert await resolve_merges(async_db, user_id=diver.id, uuids=uuids) == {}
+
+    @pytest.mark.asyncio
+    async def test_every_file_is_on_the_surviving_dive_before_the_others_go(
+        self, volume: Any, merging: None, async_db: AsyncSession, db: Session, diver: User
+    ) -> None:
+        """The cascade takes only what a merge leaves behind - collided links, cylinders and
+        the conditions row - so the logbook's stored objects number the same either side."""
+        dives = [dive for dive, _ in await _session(async_db, db, diver, SESSION[:3])]
+        tag = create_tag(db, diver)
+        db.add_all([DiveTag(dive_id=dive.id, tag_id=tag.id, position=0) for dive in dives])
+        db.add_all([DiveMixture(dive_id=dive.id, gas_number=0, oxygen=21.0, helium=0.0) for dive in dives])
+        db.commit()
+        stored = sorted(path.name for path in volume.rglob("*") if path.is_file())
+        files = (await async_db.execute(select(DiveFile.id).where(DiveFile.user_id == diver.id))).scalars().all()
+        survivor = dives[0].id
+
+        await _merge(async_db, diver, *dives)
+
+        assert sorted(path.name for path in volume.rglob("*") if path.is_file()) == stored
+        rows = (await async_db.execute(select(DiveFile.id, DiveFile.dive_id).where(DiveFile.user_id == diver.id))).all()
+        assert sorted(row.id for row in rows) == sorted(files)
+        assert {row.dive_id for row in rows} == {survivor}
+        tagged = (await async_db.execute(select(DiveTag.dive_id).where(DiveTag.tag_id == tag.id))).scalars().all()
+        assert tagged == [survivor]

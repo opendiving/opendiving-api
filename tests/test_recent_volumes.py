@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 from uuid6 import uuid7
@@ -100,12 +101,16 @@ def _day(day: int) -> datetime:
     return datetime(2026, 6, day, 9, 0, tzinfo=UTC)
 
 
-def _dive(db: Session, user: User, start: datetime, *volumes: float | None, is_deleted: bool = False) -> Dive:
-    dive = Dive(user_id=user.id, dive_number=1, start_time=start, submerged_time=1800, notes="", is_deleted=is_deleted)
+def _dive(db: Session, user: User, start: datetime, *volumes: float | None, deleted: bool = False) -> Dive:
+    """A dive carrying these volumes, deleted again once written when `deleted` says so."""
+    dive = Dive(user_id=user.id, dive_number=1, start_time=start, submerged_time=1800, notes="")
     db.add(dive)
     db.commit()
     db.add_all(DiveMixture(dive_id=dive.id, volume=volume) for volume in volumes)
     db.commit()
+    if deleted:
+        db.execute(delete(Dive).where(Dive.id == dive.id))
+        db.commit()
     return dive
 
 
@@ -166,7 +171,7 @@ class TestTheVolumes:
         self, db: Session, async_db: AsyncSession, diver: User, other_diver: User
     ) -> None:
         _dive(db, diver, _day(1), 12.0, None)
-        _dive(db, diver, _day(5), 15.0, is_deleted=True)
+        _dive(db, diver, _day(5), 15.0, deleted=True)
         _dive(db, other_diver, _day(6), 18.0)
         _dive(db, diver, _day(7), None)
 

@@ -1570,21 +1570,6 @@ async def delete_profile_for_recording(db: AsyncSession, *, recording_id: int, c
     return deleted
 
 
-async def delete_profiles_for_dive(db: AsyncSession, *, dive_id: int, commit: bool = True) -> bool:
-    """Hard-delete every profile of a dive. Returns whether there were any.
-
-    The dive-delete path's, and the reason `dive_id` is denormalized onto this table: dive
-    deletion is application-level (`is_deleted`), so the route issues no `DELETE FROM dive`
-    and the FK's `ON DELETE CASCADE` fires only in the account purge - see
-    `models/dive_profile.py`.
-    """
-    result = cast(CursorResult, await db.execute(delete(DiveProfile).where(DiveProfile.dive_id == dive_id)))
-    deleted = result.rowcount > 0
-    if commit:
-        await db.commit()
-    return deleted
-
-
 async def get_profile_infos_for_recordings(
     db: AsyncSession, *, recording_ids: Sequence[int]
 ) -> dict[int, DiveProfileInfo]:

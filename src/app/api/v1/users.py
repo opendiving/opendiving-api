@@ -975,8 +975,8 @@ async def read_species_life_list(
     `last_seen` are that diver's whole history with it, and `photo_sha256` is non-null when there is a photo to
     render (build `/species/{uuid}/photo?v=<digest>` from it - that route needs no token).
 
-    Counts **live** dives only, so soft-deleting a dive drops its species from this list when it
-    was the only sighting - which is also why `total_count` equals the `species_seen` on
+    Deleting a dive drops its species from this list when it was the only sighting - which is
+    also why `total_count` equals the `species_seen` on
     `GET /user/dive-stats` for the same account.
 
     `dive_site_uuid` keeps the species sighted on dives naming that site at any position, as

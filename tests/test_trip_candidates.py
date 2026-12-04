@@ -8,6 +8,7 @@ row here is built as a model instance with its own instant and offset, because t
 builder in `tests/helpers/generators.py` fixes every row at 09:00 UTC.
 """
 
+import uuid as uuid_pkg
 from datetime import UTC, date, datetime, timedelta, timezone
 from fnmatch import fnmatch
 from typing import Any
@@ -15,7 +16,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 from uuid6 import uuid7
@@ -136,6 +137,14 @@ def _dive(
 def _on(db: Session, user: User, day: date, **columns: Any) -> Dive:
     """A dive at 09:00 UTC on `day`, whose local day is that day."""
     return _dive(db, user, datetime(day.year, day.month, day.day, 9, tzinfo=UTC), **columns)
+
+
+def _deleted(db: Session, dive: Dive) -> uuid_pkg.UUID:
+    """Delete a dive's row, and hand back the uuid it held."""
+    uuid = dive.uuid
+    db.execute(delete(Dive).where(Dive.id == dive.id))
+    db.commit()
+    return uuid
 
 
 def _trip(db: Session, user: User, *parts: tuple[date | None, date | None]) -> Trip:
@@ -293,7 +302,7 @@ class TestWhichPartsCover:
         trip, elsewhere = _trip(db, diver, JUNE), _trip(db, diver, JUNE)
         own = _on(db, diver, date(2026, 6, 11), trip=trip)
         _on(db, diver, date(2026, 6, 11), trip=elsewhere)
-        _on(db, diver, date(2026, 6, 11), is_deleted=True)
+        _deleted(db, _on(db, diver, date(2026, 6, 11)))
         _on(db, other_diver, date(2026, 6, 11))
         candidate = _on(db, diver, date(2026, 6, 10))
 
@@ -459,7 +468,7 @@ class TestTheContacts:
         _on(db, diver, date(2026, 6, 9), trip=trip, contact_id=older.id)
         _on(db, diver, date(2026, 6, 12), trip=trip)
         _on(db, diver, date(2026, 6, 12), contact_id=a_candidate_s.id)
-        _on(db, diver, date(2026, 6, 13), trip=trip, contact_id=older.id, is_deleted=True)
+        _deleted(db, _on(db, diver, date(2026, 6, 13), trip=trip, contact_id=older.id))
 
         assert (await _read(async_db, diver, trip))["contact_uuids"] == [str(newer.uuid), str(older.uuid)]
 
@@ -474,16 +483,17 @@ class TestAddingThem:
         trip, elsewhere = _trip(db, diver, JUNE), _trip(db, diver, JUNE)
         candidate = _on(db, diver, date(2026, 6, 11))
         on_a_trip = _on(db, diver, date(2026, 6, 11), trip=elsewhere)
-        deleted = _on(db, diver, date(2026, 6, 11), is_deleted=True)
+        deleted = _deleted(db, _on(db, diver, date(2026, 6, 11)))
         someone_else_s = _on(db, other_diver, date(2026, 6, 11))
         assert await _counts(async_db, diver, trip) == (1, [1])
 
-        named = [candidate, on_a_trip, deleted, someone_else_s]
-        assert await _add(async_db, diver, trip, {"dive_uuids": [str(d.uuid) for d in named]}) == 1
+        named = [candidate, on_a_trip, someone_else_s]
+        uuids = [str(dive.uuid) for dive in named]
+        assert await _add(async_db, diver, trip, {"dive_uuids": [*uuids[:2], str(deleted), uuids[2]]}) == 1
 
         for dive in named:
             db.refresh(dive)
-        assert [dive.trip_id for dive in named] == [trip.id, elsewhere.id, None, None]
+        assert [dive.trip_id for dive in named] == [trip.id, elsewhere.id, None]
         assert await _counts(async_db, diver, trip) == (0, [0])
         assert (await _read(async_db, diver, trip))["dive_count"] == 1
 

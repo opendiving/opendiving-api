@@ -31,7 +31,7 @@ def _dive_count() -> Any:
     return (
         select(func.count(DiveTag.id))
         .join(Dive, Dive.id == DiveTag.dive_id)
-        .where(DiveTag.tag_id == Tag.id, Dive.is_deleted.is_(False))
+        .where(DiveTag.tag_id == Tag.id)
         .correlate(Tag)
         .scalar_subquery()
     )

@@ -890,9 +890,9 @@ def delete_after_commit(db: AsyncSession | Session, keys: str | list[str]) -> No
     """Schedule a delete for when the session's *current* transaction commits.
 
     This is what keeps every existing `commit: bool = False` composition working
-    unchanged. `erase_certification` soft-deletes the row and hard-deletes its files in one
-    caller-owned transaction, so the delete has to ride *that* commit rather than an inner
-    one - and must not happen at all if the caller rolls back.
+    unchanged. `erase_certification` deletes the row and its files in one caller-owned
+    transaction, so the delete has to ride *that* commit rather than an inner one - and must
+    not happen at all if the caller rolls back.
 
     Only appends to the session's `info` dict; the listeners registered below do the
     deleting. That is deliberate rather than incidental: much of the suite drives these

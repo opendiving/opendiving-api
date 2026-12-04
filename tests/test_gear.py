@@ -260,7 +260,7 @@ class TestReplaceJoinRows:
 
 class TestRecalculateGearDiveCounts:
     @pytest.mark.asyncio
-    async def test_updates_only_the_users_items_and_only_live_dives_count(self) -> None:
+    async def test_updates_only_the_users_items(self) -> None:
         db = MagicMock()
         db.execute = AsyncMock()
         db.commit = AsyncMock()
@@ -269,15 +269,14 @@ class TestRecalculateGearDiveCounts:
 
         statement = str(db.execute.await_args.args[0].compile(compile_kwargs={"literal_binds": True}))
         assert statement.startswith("UPDATE gear_item SET dive_count=fresh.dive_count, dive_time=fresh.dive_time")
-        # One pass over the links, left-joined so an item no live dive uses reads 0.
+        # One pass over the links, left-joined so an item no dive uses reads 0.
         assert "GROUP BY uses.gear_item_id" in statement
         assert "FROM gear_item LEFT OUTER JOIN" in statement
         # A dive names an item through its gear list or a cylinder's vessel, once either way.
         assert " UNION SELECT dive_mixture.dive_id" in statement
         assert "dive_mixture.gear_item_id IS NOT NULL" in statement
         assert "gear_item.user_id = 42" in statement
-        # Soft-deleted dives must not contribute to any item's count.
-        assert "dive.is_deleted IS false" in statement
+        assert "is_deleted" not in statement
         # Rows already holding the right count are skipped rather than rewritten.
         assert "IS DISTINCT FROM" in statement
         db.commit.assert_awaited_once()

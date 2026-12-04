@@ -483,24 +483,6 @@ class TestReassignDivesToTrip:
         assert _trip_ids(db, mine, not_mine) == [doomed.id, theirs.id]
 
     @pytest.mark.asyncio
-    async def test_soft_deleted_dives_stay_behind(self, db: Session, async_db: AsyncSession, diver: User) -> None:
-        """They are outside everything the diver can see, and leaving them preserves the
-        pairing they were logged with - which is what a plain delete does to every dive.
-        The count has to match too, or the toast contradicts the number the confirmation
-        dialog got from `GET /dives?trip_uuid=...`."""
-        doomed, replacement = create_trip(db, diver), create_trip(db, diver)
-        live = create_dive(db, diver, trip=doomed)
-        erased = create_dive(db, diver, trip=doomed, is_deleted=True)
-
-        moved = await reassign_dives_to_trip(
-            async_db, user_id=diver.id, from_trip_id=doomed.id, to_trip_id=replacement.id
-        )
-        await async_db.commit()
-
-        assert moved == 1
-        assert _trip_ids(db, live, erased) == [replacement.id, doomed.id]
-
-    @pytest.mark.asyncio
     async def test_a_moved_dive_is_stamped_as_updated(self, db: Session, async_db: AsyncSession, diver: User) -> None:
         """`TimestampMixin` gives `updated_at` no `onupdate`, so a bulk `UPDATE` that
         forgets it leaves the row claiming it has not changed since it was written. The
@@ -675,21 +657,6 @@ class TestReplaceDiveSiteOnDives:
 
         assert moved == 0
         assert await _sites_of(async_db, not_mine) == [(theirs.id, 0)]
-
-    @pytest.mark.asyncio
-    async def test_soft_deleted_dives_stay_behind(self, db: Session, async_db: AsyncSession, diver: User) -> None:
-        doomed, replacement = create_dive_site(db, diver), create_dive_site(db, diver)
-        live, erased = create_dive(db, diver), create_dive(db, diver, is_deleted=True)
-        for dive in (live, erased):
-            await replace_dive_sites_for_dive(async_db, dive_id=dive.id, dive_site_ids=[doomed.id])
-
-        moved = await replace_dive_site_on_dives(
-            async_db, user_id=diver.id, from_dive_site_id=doomed.id, to_dive_site_id=replacement.id
-        )
-        await async_db.commit()
-
-        assert moved == 1
-        assert await _sites_of(async_db, erased) == [(doomed.id, 0)]
 
     @pytest.mark.asyncio
     async def test_a_site_moved_onto_itself_destroys_nothing(

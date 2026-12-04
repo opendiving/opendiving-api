@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
@@ -290,16 +290,19 @@ class TestTheDatabase:
         ]
 
     @pytest.mark.asyncio
-    async def test_the_list_counts_live_dives_and_keeps_a_tag_on_none(
+    async def test_the_list_counts_the_dives_and_keeps_a_tag_on_none(
         self, db: Session, async_db: AsyncSession, diver: User
     ) -> None:
         """What `GET /dives?tag_uuid=` matches, so the list and the Tags card agree. A tag no
-        dive carries any more stays, counting zero, until it is deleted."""
+        dive carries any more stays, counting zero, until it is deleted. A deleted dive takes its
+        tag rows with it."""
         carried, unused = create_tag(db, diver, name="wreck"), create_tag(db, diver, name="drift")
-        live, hidden = create_dive(db, diver), create_dive(db, diver, is_deleted=True)
+        live, deleted = create_dive(db, diver), create_dive(db, diver)
         carried_id, user_id = carried.id, diver.id
         await replace_tags_for_dive(async_db, live.id, [carried_id])
-        await replace_tags_for_dive(async_db, hidden.id, [carried_id])
+        await replace_tags_for_dive(async_db, deleted.id, [carried_id])
+        await async_db.execute(delete(Dive).where(Dive.id == deleted.id))
+        await async_db.commit()
 
         page = await get_tags_page(async_db, user_id=user_id, offset=0, limit=10, search=None)
 

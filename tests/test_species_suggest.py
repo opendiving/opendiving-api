@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 from uuid6 import uuid7
@@ -24,6 +25,7 @@ from src.app.api.v1.users import read_species_suggestions
 from src.app.core.config import settings
 from src.app.core.db.database import async_get_db
 from src.app.core.setup import create_application
+from src.app.models.dive import Dive
 from src.app.models.dive_dive_site import DiveDiveSite
 from src.app.models.dive_species import DiveSpecies
 from src.app.models.species_name import SpeciesName
@@ -90,15 +92,19 @@ def _log(
     *,
     day: int,
     sites: tuple[Any, ...] = (),
-    is_deleted: bool = False,
+    deleted: bool = False,
 ) -> Any:
-    dive = create_dive(db, diver, is_deleted=is_deleted)
+    """A dive logging `species`, deleted again once logged when `deleted` says so."""
+    dive = create_dive(db, diver)
     dive.start_time = datetime(2026, 6, day, 9, 0, tzinfo=UTC)
     for position, one in enumerate(species):
         db.add(DiveSpecies(dive_id=dive.id, species_id=one.id, position=position))
     for position, site in enumerate(sites):
         db.add(DiveDiveSite(dive_id=dive.id, dive_site_id=site.id, position=position))
     db.commit()
+    if deleted:
+        db.execute(delete(Dive).where(Dive.id == dive.id))
+        db.commit()
     return dive
 
 
@@ -162,7 +168,7 @@ class TestTheTiers:
         for day in (5, 6, 7):
             _log(db, diver, [third], day=day)
         for _ in range(4):
-            _log(db, diver, [third, second], day=8, sites=(north,), is_deleted=True)
+            _log(db, diver, [third, second], day=8, sites=(north,), deleted=True)
             _log(db, stranger, [third, second], day=8, sites=(north,))
         return diver, north, south, first, second, third
 
@@ -230,7 +236,7 @@ class TestTheTiers:
     ) -> None:
         diver, stranger = create_user(db), create_user(db)
         gone, theirs = create_species(db), create_species(db)
-        _log(db, diver, [gone], day=1, is_deleted=True)
+        _log(db, diver, [gone], day=1, deleted=True)
         _log(db, stranger, [theirs], day=1)
 
         assert (await _suggest(async_db, diver)).results == []

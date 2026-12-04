@@ -628,7 +628,6 @@ async def load_candidates(
             DiveRecording.start_time.is_not(None),
             DiveRecording.start_time >= around - CANDIDATE_WINDOW,
             DiveRecording.start_time <= around + CANDIDATE_WINDOW,
-            Dive.is_deleted.is_(False),
         )
         .order_by(DiveRecording.start_time, DiveRecording.id)
     )

@@ -19,10 +19,9 @@ serves its leading column exactly like a declared one.
 **And usable**, which rules out a partial index however well it leads. The lookup a foreign key
 provokes carries no predicate for one to be implied by, so Postgres scans the table rather than
 using it - measured, not reasoned about, in `DECISIONS.md` under *"The ten `is_deleted` indexes
-are recreated plain, and a partial index cannot serve a cascade"*, which is also where the two
-plain indexes on `gear_service_record` come from. That distinction is the whole reason this test
-asserts a usable index rather than any index: without it, deleting those two would leave the
-partial composites standing, this test green, and the seq scan back.
+are recreated plain, and a partial index cannot serve a cascade"*. That distinction is the whole
+reason this test asserts a usable index rather than any index: without it, a foreign key led only
+by a partial composite would leave this test green and the seq scan in place.
 
 This passes today and is expected to keep passing. Its job is the *next* model - the one whose
 `ForeignKey(...)` arrives without `index=True` beside it and without a composite that happens
@@ -72,9 +71,8 @@ def _is_partial(index: Index) -> bool:
     scans the table instead. Measured rather than assumed, and the measurement is in
     `DECISIONS.md` under *"The ten `is_deleted` indexes are recreated plain, and a partial index
     cannot serve a cascade"*: two partial indexes leading with the column being looked up, right
-    table, and a `Seq Scan` all the same. It is why `gear_service_record` carries a plain index
-    beside each of its partial ones, and why `ux_gear_service_schedule_item_kind_label` may never
-    gain a predicate.
+    table, and a `Seq Scan` all the same. It is why `ux_gear_service_schedule_item_kind_label` may
+    never gain a predicate.
     """
     return index.dialect_kwargs.get("postgresql_where") is not None
 
@@ -225,9 +223,9 @@ class TestWhatCountsAsLeadingAnIndex:
         assert foreign_key_columns_without_a_leading_index(metadata) == []
 
     def test_a_partial_index_covers_nothing_however_well_it_leads(self) -> None:
-        """`gear_service_record`'s shape before the two plain indexes were added: an index on
-        the right table, leading with the right column, that the lookup cannot use. Counting it
-        is the one way this whole file could pass while the scan it exists to prevent runs."""
+        """An index on the right table, leading with the right column, that the lookup cannot
+        use. Counting it is the one way this whole file could pass while the scan it exists to
+        prevent runs."""
         child = self._metadata().tables["child"]
         Index(
             "ix_child_parent_id_sort_key_partial",
@@ -239,8 +237,8 @@ class TestWhatCountsAsLeadingAnIndex:
         assert foreign_key_columns_without_a_leading_index(child.metadata) == ["child.parent_id"]
 
     def test_a_plain_index_beside_a_partial_one_covers_it(self) -> None:
-        """`gear_service_record`'s shape today, and the reason those two indexes are not the
-        redundant pair they look like."""
+        """A plain index beside a partial one that leads on the same column is not the redundant
+        pair it looks like: the plain one is the one the lookup uses."""
         child = self._metadata().tables["child"]
         Index(
             "ix_child_parent_id_sort_key_partial",

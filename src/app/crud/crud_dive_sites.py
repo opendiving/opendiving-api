@@ -418,26 +418,25 @@ def where_seen(species_id: int, *, user_id: int) -> ColumnElement[bool]:
     species - what its life-list entry's `dive_site_count` counts."""
     return DiveSite.id.in_(
         select(DiveDiveSite.dive_site_id)
-        .join(Dive, (Dive.id == DiveDiveSite.dive_id) & (Dive.user_id == user_id) & Dive.is_deleted.is_(False))
+        .join(Dive, (Dive.id == DiveDiveSite.dive_id) & (Dive.user_id == user_id))
         .join(DiveSpecies, (DiveSpecies.dive_id == Dive.id) & (DiveSpecies.species_id == species_id))
     )
 
 
 def _live_dives_at_sites(columns: Sequence[Any], *, user_id: int) -> Any:
-    """`dive_dive_site` narrowed to the diver's live dives, one row per site and dive.
+    """`dive_dive_site` narrowed to the diver's dives, one row per site and dive.
 
     A dive names a site at most once (`ux_dive_dive_site_dive_id_dive_site_id`), so a count
     over these rows is a count of dives, and every position counts: the second site of a
-    drift dive was dived as much as the first. `dive_dive_site` carries no liveness of its
-    own, and a soft-deleted dive keeps its rows, so `is_deleted` is read through the join -
-    as a trip's counts read it.
+    drift dive was dived as much as the first. `dive_dive_site` carries no owner of its own,
+    so the diver is read through the join.
     """
     return (
         select(*columns)
         .select_from(DiveDiveSite)
         .join(
             Dive,
-            (Dive.id == DiveDiveSite.dive_id) & (Dive.user_id == user_id) & Dive.is_deleted.is_(False),
+            (Dive.id == DiveDiveSite.dive_id) & (Dive.user_id == user_id),
         )
         .group_by(DiveDiveSite.dive_site_id)
     )

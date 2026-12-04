@@ -683,7 +683,7 @@ class TestRecalculateServiceSchedule:
 
         statement = str(db.execute.await_args_list[1].args[0].compile(compile_kwargs={"literal_binds": True}))
         assert "ORDER BY gear_service_record.serviced_on DESC, gear_service_record.id DESC" in statement
-        assert "gear_service_record.is_deleted IS false" in statement
+        assert "is_deleted" not in statement
 
     @pytest.mark.asyncio
     async def test_is_a_no_op_for_a_missing_schedule(self) -> None:
@@ -793,9 +793,8 @@ class TestAVanishedGearItemDoesNotFiveHundred:
     Every route here reads its schedule/record rows and then resolves those rows'
     `gear_item_id`s to uuids in a *second* statement, at READ COMMITTED. A
     `DELETE /gear-item/{uuid}` committing in between takes the schedule or record with it
-    (`ON DELETE CASCADE`) and leaves an id that resolves to nothing. Through the soft-delete
-    era the `gear_item` row survived, so the lookup could not miss and indexing it directly
-    was safe; it is not any more, and a `KeyError` here is a 500 on a plain `GET`.
+    (`ON DELETE CASCADE`) and leaves an id that resolves to nothing, and a `KeyError` here
+    would be a 500 on a plain `GET`.
 
     Stubbed, because arranging a real commit between two statements of one request is a
     great deal of machinery to reproduce something a mismatched pair of return values

@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import delete, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -159,8 +159,11 @@ PLUS_7 = timezone(timedelta(hours=7))
 MINUS_10 = timezone(timedelta(hours=-10))
 
 
-def _dive(db: Session, user: User, start: datetime, *, sites: tuple[DiveSite, ...] = (), **columns: Any) -> Dive:
-    """A dive at `start`, its offset the one `start` carries, naming `sites` in order."""
+def _dive(
+    db: Session, user: User, start: datetime, *, sites: tuple[DiveSite, ...] = (), deleted: bool = False, **columns: Any
+) -> Dive:
+    """A dive at `start`, its offset the one `start` carries, naming `sites` in order - deleted
+    again once written when `deleted` says so."""
     offset = start.utcoffset()
     dive = Dive(
         user_id=user.id,
@@ -175,6 +178,9 @@ def _dive(db: Session, user: User, start: datetime, *, sites: tuple[DiveSite, ..
     db.commit()
     db.add_all(DiveDiveSite(dive_id=dive.id, dive_site_id=site.id, position=n) for n, site in enumerate(sites))
     db.commit()
+    if deleted:
+        db.execute(delete(Dive).where(Dive.id == dive.id))
+        db.commit()
     return dive
 
 
@@ -193,7 +199,7 @@ class TestSitesAndDiveDays:
         _dive(db, diver, at, sites=(reef, wall))
         _dive(db, diver, at, sites=(wall, wreck))
         _dive(db, diver, at)
-        _dive(db, diver, at, sites=(gone,), is_deleted=True)
+        _dive(db, diver, at, sites=(gone,), deleted=True)
         _dive(db, other_diver, at, sites=(unvisited,))
 
         assert (await sites_and_dive_days(async_db, user_id=diver.id)).dive_site_count == 3
@@ -205,8 +211,8 @@ class TestSitesAndDiveDays:
         first = _dive(db, diver, datetime(2014, 3, 8, 0, 30, tzinfo=PLUS_7))
         last = _dive(db, diver, datetime(2026, 10, 5, 23, 30, tzinfo=MINUS_10))
         _dive(db, diver, datetime(2020, 1, 1, 9, tzinfo=UTC))
-        _dive(db, diver, datetime(2010, 1, 1, 9, tzinfo=UTC), is_deleted=True)
-        _dive(db, diver, datetime(2027, 1, 1, 9, tzinfo=UTC), is_deleted=True)
+        _dive(db, diver, datetime(2010, 1, 1, 9, tzinfo=UTC), deleted=True)
+        _dive(db, diver, datetime(2027, 1, 1, 9, tzinfo=UTC), deleted=True)
         _dive(db, other_diver, datetime(2000, 1, 1, 9, tzinfo=UTC))
         assert (first.start_time.astimezone(UTC).date(), last.start_time.astimezone(UTC).date()) == (
             date(2014, 3, 7),

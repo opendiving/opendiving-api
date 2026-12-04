@@ -366,13 +366,6 @@ class CertificationUpdateInternal(CertificationUpdate):
     updated_at: datetime
 
 
-class CertificationDelete(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    is_deleted: bool
-    deleted_at: datetime
-
-
 # -------------------- dashboard --------------------
 class CertificationExpiringItem(BaseModel):
     """One row of `GET /certifications-expiring`: just enough of a certification to

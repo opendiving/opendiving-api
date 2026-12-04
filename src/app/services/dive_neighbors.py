@@ -57,7 +57,6 @@ def _neighbor_query(user_id: int, start_time: datetime, dive_id: int, *, later: 
         )
         .where(
             Dive.user_id == user_id,
-            Dive.is_deleted.is_(False),
             _POSITION > pivot if later else _POSITION < pivot,
         )
         .order_by(*ordering)

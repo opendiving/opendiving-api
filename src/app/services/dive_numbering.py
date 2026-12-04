@@ -42,9 +42,9 @@ from ..schemas.dive import (
 
 
 def _live_dives_of(user_id: int) -> tuple[ColumnElement[bool], ...]:
-    """The criteria every query here starts from: one user's non-deleted dives, which is
-    also the shape `ix_dive_user_id_start_time` covers."""
-    return (Dive.user_id == user_id, Dive.is_deleted.is_(False))
+    """The criteria every query here starts from: one user's dives, which is also the shape
+    `ix_dive_user_id_start_time` covers."""
+    return (Dive.user_id == user_id,)
 
 
 # Both `suggest_dive_number` and `renumber_dives` order dives by `(start_time, id)`. The
@@ -74,9 +74,9 @@ async def suggest_dive_number(db: AsyncSession, user_id: int, start_time: dateti
     """
     utc_start_time, _ = split_start_time(start_time)
 
-    # Served by `ix_dive_user_id_start_time` (user_id, start_time desc, partial on
-    # `is_deleted = false`) as a one-row index scan - the reason this is a positional
-    # lookup rather than a `MAX(dive_number)` scan over the whole log.
+    # Served by `ix_dive_user_id_start_time` (user_id, start_time desc) as a one-row index
+    # scan - the reason this is a positional lookup rather than a `MAX(dive_number)` scan
+    # over the whole log.
     predecessor = await db.scalar(
         select(Dive.dive_number)
         .where(*_live_dives_of(user_id), Dive.start_time <= utc_start_time)

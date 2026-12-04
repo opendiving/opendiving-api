@@ -205,17 +205,6 @@ class TestACertificationByWhatItSays:
         assert [row.id for row in await _rows(async_db, Certification, user)][0] == card.id
         assert _counts(into_none)["certifications"] == (2, 0, 0, 0)
 
-    @pytest.mark.asyncio
-    async def test_a_deleted_card_is_nothing_to_match(self, db: Session, async_db: AsyncSession) -> None:
-        user = create_user(db)
-        _card(db, user, is_deleted=True)
-
-        plan = await _review(
-            async_db, user.id, _document(certifications=[{"agency": "padi", "name": "Advanced Open Water Diver"}])
-        )
-
-        assert _counts(plan)["certifications"] == (1, 0, 0, 0)
-
 
 # ----------------------------------------------------------------- courses
 
@@ -399,9 +388,7 @@ PERDIX = {
 
 
 async def _dives(db: AsyncSession, user: Any) -> list[Dive]:
-    rows = await db.execute(
-        select(Dive).where(Dive.user_id == user.id, Dive.is_deleted.is_(False)).order_by(Dive.start_time, Dive.id)
-    )
+    rows = await db.execute(select(Dive).where(Dive.user_id == user.id).order_by(Dive.start_time, Dive.id))
     return list(rows.scalars())
 
 

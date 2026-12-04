@@ -257,7 +257,7 @@ async def _span_dives(db: AsyncSession, *, user_id: int) -> tuple[list[SpanDive]
             DiveRecording.mode,
         )
         .join(DiveRecording, DiveRecording.dive_id == Dive.id)
-        .where(Dive.user_id == user_id, Dive.is_deleted.is_(False))
+        .where(Dive.user_id == user_id)
     )
     heads: dict[int, tuple[datetime, int | None, int]] = {}
     recordings: dict[int, list[SpanRecording]] = {}

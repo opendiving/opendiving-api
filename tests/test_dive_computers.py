@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import select, update
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session
 
@@ -181,7 +181,7 @@ class TestTheList:
     ) -> None:
         diver, someone = create_user(db), create_user(db)
         gone = _recorded(db, diver, PERDIX, model="Perdix 3", created=T0)
-        db.execute(update(Dive).where(Dive.id == gone.dive_id).values(is_deleted=True))
+        db.execute(delete(Dive).where(Dive.id == gone.dive_id))
         db.commit()
         _recorded(db, someone, OCEAN, model="Ocean", created=T0)
 
