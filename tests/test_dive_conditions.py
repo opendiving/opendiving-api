@@ -14,7 +14,7 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -274,6 +274,39 @@ class TestAFetchFillsTheEmptyFields:
 
         assert _row(db, dive) is None
         assert _fresh(db, dive).weather is None
+
+    @pytest.mark.asyncio
+    async def test_a_dive_deleted_while_the_provider_answers_is_skipped_and_the_run_goes_on(
+        self, db: Session, mine: Callable[..., User], redis: FakeRedis, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Deleted after the run read it as a candidate, the dive is passed over as a moved one
+        is: no row, no strike, and the next dive is answered."""
+        diver = mine(db)
+        site = _site(db, diver)
+        fine = _dive(db, diver, site=site, start_time=DAHAB_DIVE - timedelta(days=1))
+        # Newer, so it heads the queue and its request is the first one out.
+        gone = _dive(db, diver, site=site)
+        gone_id = gone.id
+        deleted = False
+
+        def deleted_meanwhile(request: httpx.Request) -> httpx.Response:
+            nonlocal deleted
+            if not deleted:
+                db.execute(delete(Dive).where(Dive.id == gone_id))
+                db.commit()
+                deleted = True
+            return dahab_answers(request)
+
+        with FakeOpenMeteo(deleted_meanwhile), caplog.at_level("ERROR"):
+            summary = await run_dive_conditions(NOW)
+
+        assert deleted
+        assert summary == "2 candidate(s): 1 fetched, 1 moved"
+        assert "could not be handled" not in caplog.text
+        assert await redis.get(f"conditions:strikes:{gone_id}") is None
+        assert db.execute(select(DiveConditions).where(DiveConditions.dive_id == gone_id)).first() is None
+        fetched = _row(db, fine)
+        assert fetched is not None and fetched.state == "fetched"
 
     @pytest.mark.asyncio
     async def test_a_redis_outage_costs_the_bookkeeping_and_not_the_fill(
