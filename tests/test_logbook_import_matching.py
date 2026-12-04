@@ -452,6 +452,9 @@ class TestADiveByItsTime:
         )
         [recording] = (await async_db.execute(select(DiveRecording).where(DiveRecording.dive_id == dive.id))).scalars()
         assert (recording.ordinal, recording.device_serial) == (0, "D9772626")
+        # Worked out from the profile where the document states nothing, and so not the dive's.
+        assert (dive.avg_depth, dive.bottom_temperature) == (None, None)
+        assert ImportNoteCode.VALUE_DERIVED not in _codes(plan)
 
     @pytest.mark.asyncio
     async def test_two_recorded_dives_are_never_one_by_time(self, db: Session, async_db: AsyncSession) -> None:

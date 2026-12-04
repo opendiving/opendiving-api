@@ -5860,17 +5860,15 @@ the missing file.
 
 ## An import matches a record by what it says, and no table keeps a rule for it
 
-A record `_resolve` would create, a remapped one included, is the caller's stored record it
+A record `_resolve` would create, a remapped one included, links to the caller's stored record it
 describes: a certification by agency, its own name under `other`, and name; a course by name, agency
-and status; a service record by the stored item, kind and date. Dates, card number and label must
-not be stated differently by both. Of several, the one agreeing on more wins, then the oldest; a
-stored record takes one record of a document. It is a link and writes nothing. A dive nothing else
-places is the stored dive whose time it shares - half the shorter dive time on one clock, or a date
-alone with its dive time and depth - where one of the two holds no recording.
+and status; a service record by item, kind and date - dates, card number and label not stated
+differently by both. Most agreement wins, then the oldest; a stored record takes one record of a
+document. A dive nothing else places is the stored dive whose time it shares - half the shorter dive
+time on one clock, or a date with equal dive time and depth - where one holds no recording.
 
 The rules are the import's alone: a renewed card, a course failed then passed and two services in a
-day are real pairs, so no unique index and no form refuses one. Rejected: identifiers unique per
-account, which reaches every read that finds a record by uuid.
+day are real pairs, so no unique index. Rejected: identifiers unique per account.
 
 ## Where the format is optional and this app is not, the record goes rather than a value being invented
 
@@ -6412,17 +6410,14 @@ index holds.
 
 ## A dive an import matches takes what it leaves empty
 
-A document dive that lands on a stored dive by anything but its identifier - its time, or every
-recording placed by a gate, a merge's record or bytes the account holds - is not created, and the
-stored dive takes each member it leaves empty: a NULL, a blank text, a list with no entry, a
-reference not set (`PlannedDiveFill`). A list is taken whole or not at all; its start, dive time and
-number never change; its fixes fill only while no file is read for them; its cylinders pair as
-`fill_dive_mixtures` pairs them, unless a recording's own write already did; an average deeper than
-its maximum is not taken. Where its recordings reach several dives, the earliest takes it; a dive
-created beside a recording nothing placed fills nothing. Whichever recording a match reached, the
-dive fills. The cost, accepted: a value the diver cleared fills again when the document is imported
-again. Rejected: filling only on a time match, which drops the notes of a dive matched by its
-recording.
+A document dive landing on a stored dive by anything but its identifier - its time, or every
+recording placed - is not created; the stored dive takes each member it leaves empty
+(`PlannedDiveFill`): what the document states, never a figure worked out from its profile. A list is
+taken whole or not at all; start, dive time and number never change; fixes fill only while no file
+is read for them; cylinders pair as `fill_dive_mixtures` pairs them unless a recording's write did.
+Recordings reaching several dives fill the earliest; a dive created beside an unplaced recording
+fills nothing. The cost, accepted: a value the diver cleared fills again on a re-import. Rejected:
+filling only on a time match, which drops a recording-matched dive's notes.
 
 ## The profile's provenance is published as a closed enum, not as `parser_key`
 

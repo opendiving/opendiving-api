@@ -3143,10 +3143,11 @@ class _Planner:
         # reader with no stated figure takes (`divejson.in_water`), and its span - in
         # milliseconds, where a dive's submerged time is whole seconds - stands in only where no
         # sample was in the water.
-        # Noted only once the dive is known to be written: a dive whose every recording a
-        # stored dive takes writes none of these values, so a note on how one was worked out
-        # would describe nothing.
+        # Noted only once the dive is known to be written: a dive that lands on a stored dive
+        # fills it with what its document states and none of these (`worked_out`), so a note
+        # on how one was worked out would describe nothing.
         derived: list[str] = []
+        worked_out: set[str] = set()
         submerged_time = bounded.get("submerged_time")
         if submerged_time is None and in_water is not None and in_water.submerged_time > 0:
             submerged_time = in_water.submerged_time
@@ -3169,6 +3170,7 @@ class _Planner:
         max_depth, avg_depth = bounded.get("max_depth"), bounded.get("avg_depth")
         if avg_depth is None and dive.avg_depth is None and in_water is not None:
             avg_depth = float(in_water.avg_depth)
+            worked_out.add("avg_depth")
             derived.append(
                 "This dive records no average depth, so it was taken as the mean depth of its own profile over the "
                 f"time it spends deeper than {IN_WATER_DEPTH} m."
@@ -3197,6 +3199,8 @@ class _Planner:
 
         stated_temperature = dive.bottom_temperature if finite(dive.bottom_temperature) else None
         temperature = bottom_temperature(stated_temperature, None if profile is None else profile.profile)
+        if stated_temperature is None:
+            worked_out.add("bottom_temperature")
 
         entry = self._position(collection, dive.uuid, dive.entry_position, "entry")
         exit_ = self._position(collection, dive.uuid, dive.exit_position, "exit")
@@ -3271,7 +3275,7 @@ class _Planner:
             self._keep_on_match(already)
             reached = {match.dive_id: match.dive_uuid for match in self._recording_matches[already:]}
             dive_id, dive_uuid = await self._earliest(reached)
-            self._fill_from(dive, record, mixtures, dive_id=dive_id, dive_uuid=dive_uuid)
+            self._fill_from(dive, record, mixtures, worked_out, dive_id=dive_id, dive_uuid=dive_uuid)
             return PlannedRecord(action=Action.SKIP, source_uuid=dive.uuid, uuid=record.uuid)
         if not matched:
             # Nothing placed a recording, so the time is all that is left to ask - and only of a
@@ -3282,13 +3286,14 @@ class _Planner:
                 record.values, holds_recordings=bool(recordings) or self._loaded.kept is not None
             )
             if overlapped is not None:
-                self._land_by_time(dive, record, recordings, mixtures, overlapped)
+                self._land_by_time(dive, record, recordings, mixtures, worked_out, overlapped)
                 return PlannedRecord(action=Action.SKIP, source_uuid=dive.uuid, uuid=record.uuid)
         for message in derived:
             self._note(ImportNoteCode.VALUE_DERIVED, message, collection=collection, uuid=dive.uuid)
         if stated_temperature is None and temperature is not None:
             # The dive form's default, derived and reported as the submerged time is - here, where the
-            # dive is known to be written, since a match writes no dive's temperature.
+            # dive is known to be written, since a dive that lands on a stored one fills no worked-out
+            # temperature.
             self._note(
                 ImportNoteCode.VALUE_DERIVED,
                 "This dive records no bottom temperature, so it was taken from the coldest reading of its own profile.",
@@ -3323,18 +3328,24 @@ class _Planner:
         dive: ImportDive,
         record: PlannedRecord,
         mixtures: list[dict[str, Any]],
+        worked_out: set[str],
         *,
         dive_id: int,
         dive_uuid: uuid_pkg.UUID,
     ) -> None:
         """Land what a document dive says of itself on the stored dive it matched, which takes
-        what it leaves empty."""
+        what it leaves empty.
+
+        What the document states, and not what was worked out from its profile where it states
+        nothing (`worked_out`): a derived value is written only where it is reported, and a
+        created dive is where the import says how each was worked out.
+        """
         self._dive_fills.append(
             PlannedDiveFill(
                 dive_id=dive_id,
                 dive_uuid=dive_uuid,
                 source_uuid=dive.uuid,
-                values=record.values,
+                values={member: value for member, value in record.values.items() if member not in worked_out},
                 children=self._dive_children(dive, mixtures),
             )
         )
@@ -3426,6 +3437,7 @@ class _Planner:
         record: PlannedRecord,
         recordings: list[PlannedRecording],
         mixtures: list[dict[str, Any]],
+        worked_out: set[str],
         overlapped: Any,
     ) -> None:
         """A document dive that is a stored dive by its time: its recordings, and the imported
@@ -3456,7 +3468,7 @@ class _Planner:
                 collection="dives",
                 uuid=dive.uuid,
             )
-        self._fill_from(dive, record, mixtures, dive_id=overlapped.id, dive_uuid=overlapped.uuid)
+        self._fill_from(dive, record, mixtures, worked_out, dive_id=overlapped.id, dive_uuid=overlapped.uuid)
 
     def _tag_names(
         self, names: Sequence[str], *, collection: str | None = None, record_uuid: uuid_pkg.UUID | None = None
