@@ -29,7 +29,6 @@ from src.app.core.exceptions.http_exceptions import UnauthorizedException
 from src.app.core.schemas import IdleTimeout, TokenData
 from src.app.core.security import blacklist_token, create_refresh_token, token_session_id
 from src.app.core.utils import cache
-from src.app.core.utils import rate_limit as rate_limit_module
 from src.app.core.utils.request_context import RequestContext
 from src.app.crud.crud_user_sessions import revoke_session
 from src.app.models.user import User
@@ -375,11 +374,12 @@ class TestRefreshTokenReuseLogging(SignedInAccount):
     """
 
     @pytest.fixture(autouse=True)
-    def _rate_limiter_has_already_warned(self, monkeypatch):
-        # The endpoint's rate limiter warns once per process that it is not enforcing, so
-        # whether that record lands in these tests' `caplog` would otherwise depend on which
-        # test in the worker reached it first.
-        monkeypatch.setattr(rate_limit_module, "_degraded", True)
+    def _no_rate_limiter(self):
+        # The limiter logs once per process as it stops or resumes enforcing, so whether its
+        # record lands in these tests' `caplog` would otherwise depend on which test in the
+        # worker reached it first.
+        with patch("src.app.api.v1.auth.enforce_rate_limit", new_callable=AsyncMock):
+            yield
 
     @pytest.mark.asyncio
     async def test_reuse_logs_a_warning_naming_the_account(self, mock_db, caplog):
