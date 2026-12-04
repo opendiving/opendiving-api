@@ -23,6 +23,7 @@ from src.app.models.certification import Certification
 from src.app.models.course import Course
 from src.app.models.dive import Dive
 from src.app.models.dive_dive_site import DiveDiveSite
+from src.app.models.dive_mixture import DiveMixture
 from src.app.models.dive_person import DivePerson
 from src.app.models.dive_recording import DiveRecording
 from src.app.models.gear_item import GearItem
@@ -382,8 +383,8 @@ def _stored_dive(
     return dive
 
 
-def _recorded(db: Session, user: Any, dive: Dive) -> Any:
-    recording = create_dive_recording(db, user, dive)
+def _recorded(db: Session, user: Any, dive: Dive, *, ordinal: int = 0) -> Any:
+    recording = create_dive_recording(db, user, dive, ordinal=ordinal)
     recording.start_time, recording.utc_offset_minutes = dive.start_time, dive.utc_offset_minutes
     recording.duration, recording.max_depth = dive.submerged_time, 19.0
     recording.device_brand, recording.device_serial = "Suunto", "253810000400"
@@ -630,6 +631,43 @@ class TestAMatchedDiveFillsWhatItLeavesEmpty:
         assert {change["member"] for change in row.changes} >= {"notes", "visibility"}
         [row] = second.dives
         assert (row.outcome, row.uuid) == (ImportDiveOutcome.UNCHANGED, stored.uuid)
+
+    @pytest.mark.parametrize("primary", [True, False], ids=["a reading of the primary", "of a recording past it"])
+    @pytest.mark.asyncio
+    async def test_a_cylinder_paired_by_position_fills_only_from_a_reading_of_the_primary(
+        self, db: Session, async_db: AsyncSession, primary: bool
+    ) -> None:
+        """The primary's own rows came from its file, so its second reading's cylinders pair with
+        them by position; any other recording's pair by position is a guess."""
+        user = create_user(db)
+        stored = _stored_dive(db, user)
+        if not primary:
+            other = create_dive_recording(db, user, stored)
+            other.device_brand, other.device_serial = "Shearwater", "D9772626"
+            db.commit()
+        _recorded(db, user, stored, ordinal=0 if primary else 1)
+        db.add_all(
+            [
+                DiveMixture(dive_id=stored.id, gas_number=1, oxygen=32.0, helium=0.0),
+                DiveMixture(dive_id=stored.id, gas_number=2, oxygen=50.0, helium=0.0),
+            ]
+        )
+        db.commit()
+        suunto = {"device": {"brand": "suunto"}, "started_at": "2026-09-08T15:17:38+03:00"}
+        cylinders = [{"start_pressure": 200.0, "end_pressure": 60.0}, {"start_pressure": 190.0, "end_pressure": 100.0}]
+
+        plan = await _apply(async_db, user.id, _document(dives=[_dive(recordings=[suunto], cylinders=cylinders)]))
+
+        assert ImportNoteCode.RECORDING_FILLED in _codes(plan)
+        first = (
+            await async_db.execute(
+                select(DiveMixture.start_pressure, DiveMixture.end_pressure)
+                .where(DiveMixture.dive_id == stored.id)
+                .order_by(DiveMixture.id)
+            )
+        ).first()
+        assert first is not None
+        assert tuple(first) == ((200.0, 60.0) if primary else (None, None))
 
     @pytest.mark.asyncio
     async def test_a_value_cleared_since_fills_again_from_the_same_document(

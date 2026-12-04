@@ -2059,6 +2059,10 @@ class TestAClearedValueStaysCleared:
             await _attach(db, diver, dive, OCEAN_JSON, "dive.json")
         elif action == "the FIT again":
             await _attach(db, diver, dive, OCEAN_FIT, "dive.fit")
+        elif action == "the same files imported again":
+            # The Ocean's records match its recording past the first, so its cylinder pairs with
+            # the dive's by position, a guess, and fills nothing the row already records against.
+            await _import(db, diver, cls.FILES)
         elif action == "a file deleted":
             await delete_dive_file(db, file_id=await cls._file_id(db, dive, "fit"))
         elif action == "a recording deleted":
@@ -2083,6 +2087,7 @@ class TestAClearedValueStaysCleared:
         [
             "the JSON again",
             "the FIT again",
+            "the same files imported again",
             "a file deleted",
             "a recording deleted",
             "a recording promoted",
