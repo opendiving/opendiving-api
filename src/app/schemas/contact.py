@@ -2,9 +2,9 @@ import uuid as uuid_pkg
 from collections.abc import Iterable, Mapping
 from datetime import datetime
 from enum import StrEnum
-from typing import Annotated, Any, ClassVar, Self
+from typing import Annotated, Any, ClassVar
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from ..core.schemas import (
     NOTES_MAX_LENGTH,
@@ -14,7 +14,7 @@ from ..core.schemas import (
     StoredVocabulary,
     Trimmed,
 )
-from .link import LINK_URL_MAX, Link, LinkRead, LinksRead, LinksUpdate, LinksWrite, canonical_links, check_link_url
+from .link import LinksRead, LinksUpdate, LinksWrite
 from .location import Latitude, Longitude, WholeCoordinatePair
 
 # DiveJSON §6.18's bounds, and the widths of the columns behind them.
@@ -57,46 +57,6 @@ def canonical_roles(values: Iterable[ContactRole]) -> list[ContactRole]:
     """
     present = set(values)
     return [role for role in ContactRole if role in present]
-
-
-def _website(value: str | None) -> str | None:
-    return None if value is None else check_link_url(value)
-
-
-# The contact's first link's address under the member's old name, for a client that writes no
-# `links` yet; it leaves the wire once none does. See *"A contact's `website` is its first
-# link"* in DECISIONS.md.
-ContactWebsite = Annotated[
-    str | None,
-    Field(
-        default=None,
-        max_length=LINK_URL_MAX,
-        examples=["https://blueocean.example"],
-        description="The first link's address, for a client that does not send `links`; not with `links`",
-    ),
-    AfterValidator(_website),
-]
-WEBSITE_WITH_LINKS = "Send links or website, not both"
-
-
-def links_after_website(stored: list[LinkRead], website: str | None) -> list[dict[str, Any]] | None:
-    """A contact's links once a write naming `website` alone has landed, or `None` where it
-    changes nothing.
-
-    The address equal to the stored first one is the echo of a client that sends the whole
-    record on every save, and leaves the list as it is. Another one replaces the first entry's
-    address and clears its label, the label having named the old page, or becomes the only
-    entry; null removes the first entry.
-    """
-    first = stored[0].url if stored else None
-    if website == first:
-        return None
-    rest = [Link.model_validate(entry.model_dump()) for entry in stored[1:]]
-    if website is None:
-        entries = rest
-    else:
-        entries = [Link(url=website, label=None), *rest]
-    return [entry.model_dump() for entry in canonical_links(entries)]
 
 
 ContactEmail = Annotated[
@@ -266,18 +226,9 @@ class ContactRead(ContactBase, _ContactReadFields, PublicUUIDSchema):
     """Public representation of a contact, keyed by its opaque `uuid`."""
 
     name: StoredName
-    website: Annotated[
-        str | None,
-        Field(default=None, description="The first link's address, or null with no links; read `links` instead"),
-    ]
     address: ContactAddressRead | None = None
     user_uuid: uuid_pkg.UUID
     created_at: datetime
-
-    @model_validator(mode="after")
-    def _website_is_the_first_link(self) -> Self:
-        self.website = self.links[0].url if self.links else None
-        return self
 
 
 class ContactReadInternal(ContactBase, _ContactReadFields, ContactAddressColumns, PublicUUIDSchema):
@@ -291,22 +242,11 @@ class ContactReadInternal(ContactBase, _ContactReadFields, ContactAddressColumns
 
 
 class ContactCreate(ContactBase, _ContactWriteFields, WholeCoordinatePair):
-    """`website` alone stores a single link with no label, and null or nothing stores none."""
-
     model_config = ConfigDict(extra="forbid")
 
-    website: ContactWebsite
     address: Annotated[
         ContactAddressInput | None, Field(default=None, description="Postal address; `country` required")
     ]
-
-    @model_validator(mode="after")
-    def _website_is_the_first_link(self) -> Self:
-        if "website" in self.model_fields_set:
-            if "links" in self.model_fields_set:
-                raise ValueError(WEBSITE_WITH_LINKS)
-            self.links = canonical_links([] if self.website is None else [Link(url=self.website, label=None)])
-        return self
 
 
 class ContactCreateInternal(ContactBase, _ContactWriteFields, ContactAddressColumns, WholeCoordinatePair):
@@ -372,12 +312,11 @@ class ContactUpdateRequest(_ContactUpdateFields):
 
     Naming `address` **replaces** the stored one whole, as a dive site's `location` is
     replaced: a partial one would leave the old street under a new country. An explicit
-    null clears it. `website`, sent without `links`, acts on the first stored link.
+    null clears it.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    website: ContactWebsite
     address: Annotated[
         ContactAddressInput | None,
         Field(
@@ -385,12 +324,6 @@ class ContactUpdateRequest(_ContactUpdateFields):
             description="Replaces the postal address whole; `country` required. Null clears it, omitting leaves it",
         ),
     ]
-
-    @model_validator(mode="after")
-    def _links_or_website(self) -> Self:
-        if {"website", "links"} <= self.model_fields_set:
-            raise ValueError(WEBSITE_WITH_LINKS)
-        return self
 
 
 class ContactUpdateInternal(ContactUpdate):

@@ -191,14 +191,6 @@ class TestTheSearchedListSelectsTheMappersColumns:
             column.key for column in GearItem.__table__.columns
         }
 
-    @pytest.mark.asyncio
-    async def test_the_contact_s_unmapped_website_is_not_selected(self) -> None:
-        statement = await self._statement(Contact)
-
-        assert {column.key for column in statement.selected_columns} == {
-            column.key for column in Contact.__table__.columns
-        } - {"website"}
-
 
 class TestListCacheKeys:
     @pytest.mark.parametrize("resource", [_dive_site_cache, _trip_cache, _course_cache, _contact_cache])

@@ -1,4 +1,4 @@
-from sqlalchemy import JSON, CheckConstraint, Column, Float, ForeignKey, Index, String, Text, func
+from sqlalchemy import JSON, CheckConstraint, Float, ForeignKey, Index, String, Text, func
 from sqlalchemy.orm import Mapped, declared_attr, mapped_column
 
 from ..core.db.database import Base
@@ -25,11 +25,6 @@ class Contact(Base, PublicUUIDMixin, TimestampMixin):
     """
 
     __tablename__ = "contact"
-    # `website` is unmapped and dropped a deploy later: DECISIONS.md, "A column the serving
-    # build maps is dropped a deploy after it is unmapped". Nothing here reads or writes it;
-    # the trigger `contact_website_mirror` keeps it the first link's address for the previous
-    # build, which reads it.
-    __mapper_args__ = {"exclude_properties": ["website"]}
 
     id: Mapped[int] = mapped_column("id", autoincrement=True, nullable=False, primary_key=True, init=False)
     user_id: Mapped[int] = mapped_column(ForeignKey("user.id", ondelete="CASCADE"), index=True)
@@ -62,7 +57,6 @@ class Contact(Base, PublicUUIDMixin, TimestampMixin):
     @classmethod
     def __table_args__(cls) -> tuple:
         return (
-            Column("website", String(512), nullable=True),
             # An address is anchored on its country (DiveJSON §6.19 and UDDF's `<address>`
             # both require one), so a row with a street and no country is an address no
             # export can write. The request schema requires the country already; this is

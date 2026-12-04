@@ -104,17 +104,6 @@ class TestTheWriteSchema:
         with pytest.raises(ValidationError):
             ContactCreate.model_validate({"name": "Blue Ocean", "roles": ["resort"]})
 
-    @pytest.mark.parametrize("website", ["https://blueocean.example", "http://blueocean.example/dahab"])
-    def test_a_website_is_an_absolute_http_url(self, website: str) -> None:
-        assert ContactCreate.model_validate({"name": "Blue Ocean", "website": website}).website == website
-
-    @pytest.mark.parametrize("website", ["blueocean.example", "ftp://blueocean.example", "https://"])
-    def test_anything_a_link_cannot_open_is_refused(self, website: str) -> None:
-        """A bare host is the client's to complete with `https://`; a guess here would be a
-        second copy of that rule."""
-        with pytest.raises(ValidationError, match="absolute http or https URL"):
-            ContactCreate.model_validate({"name": "Blue Ocean", "website": website})
-
     def test_an_email_has_to_be_one(self) -> None:
         with pytest.raises(ValidationError):
             ContactCreate.model_validate({"name": "Blue Ocean", "email": "not an address"})
@@ -145,7 +134,7 @@ class TestTheWriteSchema:
         with pytest.raises(ValidationError, match="cannot be null"):
             ContactUpdateRequest.model_validate({field: None})
 
-    @pytest.mark.parametrize("field", ["phone", "email", "website", "address"])
+    @pytest.mark.parametrize("field", ["phone", "email", "address"])
     def test_a_patch_clears_the_nullable_members(self, field: str) -> None:
         values = ContactUpdateRequest.model_validate({field: None})
 
