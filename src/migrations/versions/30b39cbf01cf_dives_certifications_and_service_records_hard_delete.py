@@ -13,7 +13,8 @@ is not a deletion, and its uuid goes on naming the dive it joined. A chain that 
 dive with no pointer writes nothing. Then every flagged row of the three tables is deleted, the
 cascades taking what hangs off each; a stored object that only a dive or certification deleted from
 the admin panel still named is left to `src/scripts/sweep_orphaned_files.py`, since a revision has
-no blob store.
+no blob store. The folded-dive backfill read the flagged dives deleted here and goes with them, so an
+instance repairs its old merges with it before upgrading past the last release that carries it.
 
 Then `is_deleted`, `deleted_at` and `merged_into_id` go. The five indexes partial on the flag come
 back plain under their names, and the four plain indexes that would then only repeat one of those

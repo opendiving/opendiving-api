@@ -37,12 +37,13 @@ wrote alone during that overlap. The second deploy's own overlap still fails the
 writes and reads of the column until the switch: a failed write or job run, where the one-step drop
 fails every request.
 
-While the flagship serves only its owner, a drop may go in the revision that unmaps it: the build
-being replaced fails every request that reads or writes the table for one deploy, and the owner
-repeats a save made in that window. That buys one pull request where the rule costs two and
-scaffolding that exists only to be deleted. Once the flagship serves anyone else, the two-deploy
-rule holds without exception. A self-hosted instance stops before it starts, so neither shape gives
-it a window.
+## A drop may go in the revision that unmaps it while the flagship serves only its owner
+
+The exception to the two-deploy drop above: the build being replaced fails every request that reads
+or writes the table for one deploy, and the owner repeats a save made in that window. That buys one
+pull request where the rule costs two, and no scaffolding that exists only to be deleted. Once the
+flagship serves anyone else, the two-deploy rule holds without exception. A self-hosted instance
+stops before it starts, so neither shape gives it a window.
 
 ## Domain `CheckConstraint`s need a manual `ALTER TABLE` on existing DBs
 
@@ -2752,15 +2753,10 @@ implementation, and the `ON DELETE` rule on every referencing FK fires — `SET 
 `gear_service_schedule.gear_item_id`. A dive's, a certification's or a service record's delete adds
 only the stored files' keys read first and what the route recalculates.
 
-Rejected: soft delete with `is_deleted` filters in `get_dive_sites_for_dive`,
-`get_gear_items_for_dives` and `get_gear_items_for_sets`, `_owned`'s resurrection in
-`services/export/loader.py`, and `soft_delete_schedules_for_gear_item` hand-rolling a cascade. A
+Rejected: soft delete with liveness filters on the reads, and a cascade hand-rolled in Python. A
 read filter is not a local change: a lossy read plus a wholesale-replace write lets a client destroy
-what the read hid, in another repo, on an unrelated action; no client can preserve a reference it
-was never handed. `resolve_trip_id_for_user`, `resolve_dive_site_ids_for_user` and
-`resolve_gear_item_ids_for_user` already refuse a deleted row, so filtering reads to match them is
-the narrower fix; not having a row the writes refuse is the wider. With nothing hidden, echoing a
-read back destroys nothing.
+what the read hid, on an unrelated action, since no client can preserve a reference it was never
+handed. With nothing hidden, echoing a read back destroys nothing.
 
 ## The three objections to "clear the link", and why none holds
 
@@ -2811,15 +2807,10 @@ come back plain; a gone row gives name reuse for free. Every `is_archived`/`is_a
 stays.
 
 A partial index cannot serve a referential-integrity lookup: the cascade's
-`SELECT 1 FROM ONLY gear_service_record x WHERE gear_item_id = $1 FOR KEY SHARE OF x` carries no
-`is_deleted` clause, so Postgres seq-scans past a partial index. Hence
-`ux_gear_service_schedule_item_kind_label` unpartitioned as the only index on
-`gear_service_schedule.gear_item_id`, a cascade target. Once the five indexes partial on a dive's, a
-certification's or a service record's flag are plain, each serves its leading column's lookups, and
-the plain index that only repeated that column goes: `ix_dive_user_id`, `ix_certification_user_id`,
-`ix_gear_service_record_gear_item_id`, `ix_gear_service_record_schedule_id`.
-`tests/test_foreign_key_indexes.py` counts a partial index as none; see *"Every foreign key column
-leads an index, and a test says so"*.
+`SELECT 1 ... FOR KEY SHARE` carries no predicate, so Postgres seq-scans past it, which keeps
+`ux_gear_service_schedule_item_kind_label` unpartitioned. The five indexes once partial on a dive's,
+a certification's or a service record's flag are plain, and the plain indexes that only repeated
+their leading column are gone. `tests/test_foreign_key_indexes.py` counts a partial index as none.
 
 ## Hard-deleting the five tables: The DDL
 
@@ -5820,20 +5811,17 @@ Spec §9's duplicate-member rule is a parsing rule — `json` keeps the last val
 
 ## A uuid is preserved, matched, created again or remapped, and which one is a property of the instance
 
-Every caller-owned collection takes one of three branches on a document uuid. Unclaimed, a deleted
-record's among them: create under that uuid, preserving identity across instances (next section).
-The caller's: nothing is written, counted as `linked` — the idempotence invariant; a dive's uuid a
-merge removed is the caller's dive it joined (*"A merge is not a deletion"*). Another account's,
-merged-away uuids included: mint a fresh uuid, create under it, remap every reference.
+A document uuid takes one of three branches. Unclaimed, a deleted record's among them: create under
+it, preserving identity across instances. The caller's, or a uuid a merge of theirs removed: write
+nothing, counted as `linked` — the idempotence invariant. Another account's: mint a fresh uuid and
+remap every reference.
 
-A fifth remap — two records of one collection claiming one uuid — is decided in
-`_claim_document_uuid` first and has its own note code; see *The two remaps are two codes, because
-they differ in what happened to other records*.
+Two records of one collection claiming one uuid are decided first (*The two remaps are two codes,
+because they differ in what happened to other records*).
 
-The remap branch cannot be idempotent: `dive` has no unique constraint, so a second import creates a
-second copy; the review reports the creation set first. The upload's pass keeps what it minted and
-the apply's takes the same uuids, so a dive is written at the uuid the review showed. Rejected: a
-source-uuid provenance column, a schema-wide change for one corner case.
+The remap branch cannot be idempotent: a second import creates a second copy, and the review reports
+the creation set first. The apply takes the uuids the upload minted, so a dive is written at the
+uuid the review showed. Rejected: a source-uuid provenance column, schema-wide for one corner case.
 
 `species` is exempt: it belongs to nobody, and import never creates or claims a catalog row.
 
@@ -6394,18 +6382,15 @@ SAC. Fixes come from the files in attach order: one rule a client can predict.
 
 ## A merge is not a deletion
 
-`POST /dives/merge` deletes every dive it absorbs and writes each one's uuid, and every uuid already
-merged into it, to `dive_merged_uuid` against the surviving dive, so a uuid is one lookup from its
-dive and never a chain. An import and `POST /dive-computers/known-dives` resolve a uuid there to the
-dive it joined (`merged_dives.py`, the planner's `_dive_rows_by_uuid`); deleting that dive takes its
-rows, and a uuid of another account's merge is remapped. No index holds those uuids apart from the
-dives' own, so the rule is held where they are written: a merge writes one in the transaction that
-deletes the row holding it, and an import never creates a dive under a uuid that resolves to one. An
-import asks `merge_holding` before the same-recording gate: a record of the same computer whose
-start `holds_listed_start` places inside a merge's recording belongs to it, filling nothing and
-adding, unread, only files the account lacks. A recording no gate places whose file a dive holds
-belongs there too. Rejected: keeping the merged-away rows soft-deleted, which keeps a flag and its
-predicate in every read; a list of uuids on the surviving row, which no unique index holds.
+`POST /dives/merge` deletes each dive it absorbs and writes its uuid, and every uuid already merged
+into it, to `dive_merged_uuid` against the survivor, so a uuid is one lookup from its dive. An
+import and `POST /dive-computers/known-dives` resolve it there; deleting the dive takes its rows. No
+index holds those uuids apart from the dives' own, so the writers hold the rule: a merge writes one
+in the transaction that deletes its row, and an import never creates a dive under a uuid that
+resolves to one. An import asks `merge_holding` before the same-recording gate, so a record whose
+start lies inside a merge's recording belongs to it. Rejected: keeping merged-away rows
+soft-deleted, a flag and a predicate in every read; a uuid list on the survivor, which no unique
+index holds.
 
 ## `PlannedRecordingMatch` carries an ordinal, because a fill can land on a secondary recording
 
