@@ -1028,10 +1028,10 @@ class TestAppliedAsReviewed:
         """Deleted through the api between the review and the Import: the file's dive is what any
         import makes of it, a new dive, and its row reads that dive and says the review did not
         show it."""
-        # A FIT gives its dive no id, so the uuid derives from the file's digest and every
-        # account importing this fixture derives the same one. Held by another account, it is
-        # remapped on every import, so the new dive cannot come back at the reviewed uuid.
-        # Seeded here rather than left to whichever test imported it earlier in the worker.
+        # A FIT gives its dive no id, so the importer derives one from the file's digest and
+        # every account importing this fixture derives the same one. Held by another account,
+        # it is remapped on every import, so the new dive cannot come back at the reviewed
+        # uuid. Seeded here rather than left to whichever test imported it earlier in the worker.
         await upload_and_apply(async_db, create_user(db), [("dive.fit", OCEAN_FIT)])
         diver = create_user(db)
         await upload_and_apply(async_db, diver, [("dive.fit", OCEAN_FIT)])

@@ -1097,9 +1097,9 @@ class TestADeletedDiveIsNewToAnImport:
         self, volume: Any, async_db: AsyncSession, db: Session, file: tuple[str, bytes], held_elsewhere: bool
     ) -> None:
         if held_elsewhere:
-            # A FIT gives its dive no id, so the uuid derives from the file's digest and every
-            # account importing this fixture derives the same one. Seeded here rather than left
-            # to whichever test imported it earlier in the worker.
+            # A FIT gives its dive no id, so the importer derives one from the file's digest and
+            # every account importing this fixture derives the same one. Seeded here rather than
+            # left to whichever test imported it earlier in the worker.
             await _import(async_db, create_user(db), [file])
         diver = create_user(db)
         [created] = (await _import(async_db, diver, [file])).dives

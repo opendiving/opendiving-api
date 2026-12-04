@@ -29,6 +29,7 @@ from src.app.core.exceptions.http_exceptions import UnauthorizedException
 from src.app.core.schemas import IdleTimeout, TokenData
 from src.app.core.security import blacklist_token, create_refresh_token, token_session_id
 from src.app.core.utils import cache
+from src.app.core.utils import rate_limit as rate_limit_module
 from src.app.core.utils.request_context import RequestContext
 from src.app.crud.crud_user_sessions import revoke_session
 from src.app.models.user import User
@@ -60,16 +61,6 @@ def _request(cookies: dict[str, str]) -> Mock:
     request.client.host = "203.0.113.7"
     request.headers = {"user-agent": CONTEXT.user_agent}
     return request
-
-
-def _auth_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
-    """The records the endpoint itself logged.
-
-    `caplog` collects every logger that propagates to the root, and the rate limiter the
-    endpoint calls first warns once per process that it is not enforcing - so whether that
-    warning lands in a given test depends on which test reached it first in the worker.
-    """
-    return [record for record in caplog.records if record.name == AUTH_LOGGER]
 
 
 def _refresh_cookie(response: Response) -> str:
@@ -383,6 +374,13 @@ class TestRefreshTokenReuseLogging(SignedInAccount):
     malformed token, which is noise rather than a security event.
     """
 
+    @pytest.fixture(autouse=True)
+    def _rate_limiter_has_already_warned(self, monkeypatch):
+        # The endpoint's rate limiter warns once per process that it is not enforcing, so
+        # whether that record lands in these tests' `caplog` would otherwise depend on which
+        # test in the worker reached it first.
+        monkeypatch.setattr(rate_limit_module, "_degraded", True)
+
     @pytest.mark.asyncio
     async def test_reuse_logs_a_warning_naming_the_account(self, mock_db, caplog):
         blacklist = FakeTokenBlacklist()
@@ -399,9 +397,9 @@ class TestRefreshTokenReuseLogging(SignedInAccount):
                 with pytest.raises(UnauthorizedException, match="Invalid refresh token."):
                     await refresh_access_token(_request({"refresh_token": spent}), Response(), mock_db)
 
-        (record,) = _auth_records(caplog)
-        assert record.levelno == logging.WARNING
-        message = record.getMessage()
+        assert len(caplog.records) == 1
+        assert caplog.records[0].levelno == logging.WARNING
+        message = caplog.records[0].getMessage()
         assert str(USER_UUID) in message
         assert "after it was revoked" in message
 
@@ -420,7 +418,7 @@ class TestRefreshTokenReuseLogging(SignedInAccount):
         ):
             await refresh_access_token(_request({"refresh_token": "not-a-jwt"}), Response(), mock_db)
 
-        assert _auth_records(caplog) == []
+        assert caplog.records == []
 
     @pytest.mark.asyncio
     async def test_the_response_is_identical_either_way(self, mock_db):
