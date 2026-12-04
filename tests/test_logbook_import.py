@@ -566,6 +566,13 @@ class TestIdempotence:
         )
         for model in (Dive, Certification, Course, GearServiceRecord):
             assert len((await async_db.execute(select(model.id).where(model.user_id == destination.id))).all()) == 1
+        # Nothing of these was imported under any identifier, new or not.
+        assert not [
+            note
+            for note in second.notes
+            if note.code is ImportNoteCode.RECORD_REMAPPED_REFERENCES_FOLLOW
+            and note.collection in {"dives", "certifications", "courses", "gear_service_records"}
+        ]
 
     @pytest.mark.asyncio
     async def test_a_record_under_a_new_identifier_is_told_nothing_of_whose_the_old_one_was(

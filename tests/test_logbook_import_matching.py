@@ -189,6 +189,22 @@ class TestACertificationByWhatItSays:
         [taken] = [record.row_id for record in first.records["certifications"].values()]
         assert taken not in (dated.id, undated_later.id)
 
+    @pytest.mark.parametrize("named_first", [True, False], ids=["named first", "named second"])
+    @pytest.mark.asyncio
+    async def test_a_card_the_document_names_by_its_identifier_is_no_other_records(
+        self, db: Session, async_db: AsyncSession, named_first: bool
+    ) -> None:
+        user = create_user(db)
+        card = _card(db, user)
+        named = {"uuid": str(card.uuid), "agency": "padi", "name": "Advanced Open Water Diver"}
+        alike = {"agency": "padi", "name": "Advanced Open Water Diver"}
+
+        plan = await _review(
+            async_db, user.id, _document(certifications=[named, alike] if named_first else [alike, named])
+        )
+
+        assert _counts(plan)["certifications"] == (1, 1, 0, 0)
+
     @pytest.mark.asyncio
     async def test_a_stored_card_takes_one_record_of_a_document_and_two_alike_there_stay_two(
         self, db: Session, async_db: AsyncSession

@@ -1250,6 +1250,11 @@ class _Planner:
             action=Action.LINK, source_uuid=record.source_uuid, uuid=record.source_uuid, row_id=best[1].id
         )
 
+    def _own_rows(self, existing: Mapping[uuid_pkg.UUID, _ExistingRow]) -> set[int]:
+        """The caller's rows the document names by uuid: each is that record's, wherever in the
+        document it stands, and no other record of the document is matched to it by description."""
+        return {row.id for row in existing.values() if row.user_id == self._user_id}
+
     def _stored_row(self, collection: str, source_uuid: uuid_pkg.UUID) -> int | None:
         """The caller's stored row a document record resolved to, where it resolved to one."""
         record = self._records[collection].get(source_uuid)
@@ -2091,6 +2096,7 @@ class _Planner:
                 "end_date": Course.end_date,
             },
         )
+        self._described_rows["courses"] = self._own_rows(existing)
         for course in self._document.courses:
             self._claim_document_uuid("courses", course)
             self._records["courses"][course.uuid] = self._plan_course(course, existing, stored)
@@ -2117,8 +2123,8 @@ class _Planner:
                 "This course records no status, and this app cannot store a course without one. Nothing was "
                 "invented for it.",
             )
-        record = self._resolve("courses", course.uuid, existing)
         with self._holding_notes() as held:
+            record = self._resolve("courses", course.uuid, existing)
             agency, agency_other = self._course_agency(course.uuid, course)
             end_date = course.ends_on
             if end_date is not None and course.starts_on is not None and end_date < course.starts_on:
@@ -2624,6 +2630,7 @@ class _Planner:
                 "label": GearServiceRecord.label,
             },
         )
+        self._described_rows["gear_service_records"] = self._own_rows(existing)
         for service_record in self._document.gear_service_records:
             self._claim_document_uuid("gear_service_records", service_record)
             self._records["gear_service_records"][service_record.uuid] = self._plan_service_record(
@@ -2656,9 +2663,8 @@ class _Planner:
                 "was invented for it.",
             )
 
-        record = self._resolve(collection, service.uuid, existing)
-        if record.action is Action.SKIP:
-            return record
+        with self._holding_notes() as held:
+            record = self._resolve(collection, service.uuid, existing)
         # A stored record can describe this one only where both hang on one item: one the
         # caller already had, which the document's gear record reached.
         gear_item_id = self._stored_row("gear", gear_uuid)
@@ -2673,6 +2679,7 @@ class _Planner:
             )
             if described is not None:
                 return described
+        self._release(held)
         record.values = {
             "user_id": self._user_id,
             "kind": service.type.value,
@@ -2721,6 +2728,7 @@ class _Planner:
                 "expires_on": Certification.expires_on,
             },
         )
+        self._described_rows["certifications"] = self._own_rows(existing)
         for certification in self._document.certifications:
             self._claim_document_uuid("certifications", certification)
             self._records["certifications"][certification.uuid] = self._plan_certification(
@@ -2751,10 +2759,8 @@ class _Planner:
                 certification.uuid,
                 "A certification needs an agency this app recognizes, and this one does not name one.",
             )
-        record = self._resolve(collection, certification.uuid, existing)
-        if record.action is Action.SKIP:
-            self._count_unwritten((certification.front_file, certification.back_file))
-            return record
+        with self._holding_notes() as resolved:
+            record = self._resolve(collection, certification.uuid, existing)
         described = self._described(
             collection,
             record,
@@ -2770,7 +2776,7 @@ class _Planner:
         if described is not None:
             self._count_unwritten((certification.front_file, certification.back_file))
             return described
-        self._release(held)
+        self._release([*held, *resolved])
 
         record.values = {
             "user_id": self._user_id,
@@ -3127,7 +3133,10 @@ class _Planner:
             self._not_writing_the_file()
             return self._skip(collection, dive.uuid, "A dive needs a start time, and this one has none.")
 
-        record = self._resolve(collection, dive.uuid, existing)
+        # The remap's note is said only of a dive this import creates: one that lands on a dive
+        # the logbook has was imported under no identifier at all.
+        with self._holding_notes() as remapped:
+            record = self._resolve(collection, dive.uuid, existing)
 
         bounded = self._bounded(collection, dive.uuid, dive, DIVE_BOUNDS)
         recordings, sources = self._plan_recordings(dive)
@@ -3288,6 +3297,7 @@ class _Planner:
             if overlapped is not None:
                 self._land_by_time(dive, record, recordings, mixtures, worked_out, overlapped)
                 return PlannedRecord(action=Action.SKIP, source_uuid=dive.uuid, uuid=record.uuid)
+        self._release(remapped)
         for message in derived:
             self._note(ImportNoteCode.VALUE_DERIVED, message, collection=collection, uuid=dive.uuid)
         if stated_temperature is None and temperature is not None:

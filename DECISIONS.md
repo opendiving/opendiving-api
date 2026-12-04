@@ -5821,9 +5821,9 @@ because they differ in what happened to other records*).
 
 The remap branch shares no identifier with the copy it made, so a second import of the same document
 finds its records by what they say instead (*An import matches a record by what it says, and no
-table keeps a rule for it*). The note names no other account. The apply takes the uuids the upload
-minted, so a dive is written at the uuid the review showed. Rejected: a source-uuid provenance
-column, schema-wide for one corner case.
+table keeps a rule for it*). The note names no other account, and is said only of a record the
+import creates. The apply takes the uuids the upload minted, so a dive is written at the uuid the
+review showed. Rejected: a source-uuid provenance column, schema-wide for one corner case.
 
 `species` is exempt: it belongs to nobody, and import never creates or claims a catalog row.
 
