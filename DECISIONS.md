@@ -6314,9 +6314,8 @@ skipping its clause; same dive strict — Subsurface's `likely_same` on a differ
 one-sided figures block; same dive loose — the start window alone. Δ is between instants when both
 sides carry an offset, else between wall clocks; rejected: borrowing the account's or dive's offset,
 which DiveJSON §5.2 forbids. Attach applies same-recording within the target dive; import applies
-same-recording, then strict, then the profile rule (*Two computers are one dive by their depth
-lines*), never loose; a dive nothing places is asked its time only where one side holds no
-recording.
+same-recording, then strict, then the profile rule, never loose; a dive nothing places is asked its
+time only where one side holds no recording.
 
 ## Two computers are one dive by their depth lines, whatever their clocks say
 
@@ -6326,9 +6325,9 @@ other, agree within it over 95 % of the time either is in the water, neither rec
 minutes outside the other. A line within a metre over the middle half of its time in the water
 matches nothing: two pool sessions are one line. The clocks play no part. Import asks it after the
 strict gate and only within the 26-hour candidate window, since an upload applied at once attaches
-with nobody to confirm it; the merge list asks it of the whole log. Spans and depths are compared in
-SQL, outlines next, and samples are read only where the outlines could agree. Rejected: rounding the
-shift to quarter hours, which leaves a clock that was simply wrong drawn off its dive.
+with nobody to confirm it; the merge list asks it of the whole log, and a merge orders the dives it
+joins where their lines agree. Rejected: rounding the shift to quarter hours, which leaves a clock
+that was simply wrong drawn off its dive.
 
 ## `clock_ahead` is derived, and never typed
 
@@ -6411,16 +6410,14 @@ names those files.
 ## Merging folds each computer's records and synthesises nothing
 
 `POST /dives/merge` folds 2 to 100 dives in one transaction. The earliest survives by `merge_order`,
-on one clock (`seconds_on_one_clock`), ties by id, a dive the profile rule joins with a clock 7.5
-minutes or more off placed where its line agrees, as the merge list places it. Each arriving
-recording folds into the survivor's first same-device recording with a start, else it is appended,
-so two computers end as two recordings. A fold offsets each record by its start less the earliest's,
-joins in start order, gaps left empty, and caps once. Rejected: chained pair merges, which re-cap at
-every step and commit half a session where a later step refuses. `submerged_time` and `avg_depth`
-are the primary fold's time in the water. Blanks fill in arrival order; CNS, OTU and tank pressures
-go by side, the primary fold winning a shared tank. Rejected: fill-only, which ends the dive at the
-first restart and halves its SAC. Fixes come from the files in attach order: one rule a client can
-predict.
+on one clock (`seconds_on_one_clock`), ties by id. Each arriving recording folds into the survivor's
+first same-device recording with a start, else it is appended, so two computers end as two
+recordings. A fold offsets each record by its start less the earliest's, joins in start order, gaps
+left empty, and caps once. Rejected: chained pair merges, which re-cap at every step and commit half
+a session where a later step refuses. `submerged_time` and `avg_depth` are the primary fold's time
+in the water. Blanks fill in arrival order; CNS, OTU and tank pressures go by side, the primary fold
+winning a shared tank. Rejected: fill-only, which ends the dive at the first restart and halves its
+SAC. Fixes come from the files in attach order: one rule a client can predict.
 
 ## A merge is not a deletion
 

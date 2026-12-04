@@ -53,8 +53,10 @@ async def write_dive_computer_order(
     kept, so a computer can be placed before its first dive is uploaded. A serial that is
     blank, or that repeats another once both are trimmed and case-folded, is a 422.
 
-    Changing the order changes no dive already stored: it decides which recording is shown by
-    default only when a later upload adds a second computer's recording to a dive.
+    Changing the order changes no dive already stored. It decides which recording is shown by
+    default when a later upload adds a second computer's recording to a dive, and, where several
+    of a dive's recordings record a UTC offset, whose clock the dive's time and the others'
+    `clock_ahead` follow once that dive's recordings next change.
     """
     try:
         await set_order(db, user_id=current_user["id"], serials=order.serials)

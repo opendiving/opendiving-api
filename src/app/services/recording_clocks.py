@@ -16,7 +16,8 @@ asks that rule of stored rows, in four places:
 
 **`clock_ahead` is derived and never typed.** No route takes it, and every path that changes a
 dive's recordings settles it again, so it is a function of the recordings a dive holds and of the
-account's order of dive computers.
+account's order of dive computers as it stood when they last changed: reordering the computers
+settles nothing.
 """
 
 from collections.abc import Iterable, Mapping, Sequence
