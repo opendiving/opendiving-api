@@ -913,7 +913,8 @@ class _Planner:
         # `PlannedRecordingMatch`. Filled by `_plan_dives`, walked by the writer.
         self._recording_matches: list[PlannedRecordingMatch] = []
         self._dive_fills: list[PlannedDiveFill] = []
-        # The stored dives a dive of this document landed on by its time: each takes one.
+        # The stored dives a dive of this document landed on by its time, or names by its uuid:
+        # each takes one.
         self._overlapped: set[int] = set()
         # `None` until asked. See `_overlapping`.
         self._account_has_dives: bool | None = None
@@ -2811,6 +2812,7 @@ class _Planner:
 
     async def _plan_dives(self) -> None:
         existing = await self._dive_rows_by_uuid([dive.uuid for dive in self._document.dives])
+        self._overlapped = self._own_rows(existing)
         await self._stored_digests()
         for dive in self._document.dives:
             self._claim_document_uuid("dives", dive)
@@ -3378,7 +3380,8 @@ class _Planner:
     async def _overlapping(self, values: Mapping[str, Any], *, holds_recordings: bool) -> Any | None:
         """The stored dive a document dive nothing placed is, by its time: of the caller's
         dives - only those holding no recording, where the document dive holds one - the earliest
-        whose time the document dive's shares, and that no earlier dive of this document took.
+        whose time the document dive's shares, and that no other dive of this document takes, by its
+        identifier or by its time.
 
         Two dives that each record a time of day share it when, on one clock
         (`signed_delta_seconds`), the stretches from each one's start through its dive time

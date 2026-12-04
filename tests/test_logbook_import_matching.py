@@ -546,6 +546,19 @@ class TestADiveByItsTime:
 
         assert _counts(plan)["dives"] == (1, 0, 0, 0)
 
+    @pytest.mark.parametrize("named_first", [True, False], ids=["named first", "named second"])
+    @pytest.mark.asyncio
+    async def test_a_dive_the_document_names_by_its_identifier_is_no_other_dives(
+        self, db: Session, async_db: AsyncSession, named_first: bool
+    ) -> None:
+        user = create_user(db)
+        stored = _stored_dive(db, user)
+        named, alike = {"uuid": str(stored.uuid), **_dive()}, _dive()
+
+        plan = await _review(async_db, user.id, _document(dives=[named, alike] if named_first else [alike, named]))
+
+        assert _counts(plan)["dives"] == (1, 1, 0, 0)
+
     @pytest.mark.asyncio
     async def test_the_earliest_is_taken_and_takes_one_dive_of_a_document(
         self, db: Session, async_db: AsyncSession
