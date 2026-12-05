@@ -90,6 +90,11 @@ NAMED = {
     "gear-item": Named("/gear-item", "/gear-item/{}", lambda db, diver, name: {"name": name}),
 }
 each_named = pytest.mark.parametrize("named", [pytest.param(value, id=key) for key, value in NAMED.items()])
+# A contact's name is trimmed and never blank like the others', and is no key: two businesses share
+# one, and a diver may hold both.
+each_unique = pytest.mark.parametrize(
+    "named", [pytest.param(value, id=key) for key, value in NAMED.items() if key != "contact"]
+)
 
 
 def _name() -> str:
@@ -107,7 +112,7 @@ class TestTheName:
         assert response.status_code == 201, response.text
         assert response.json()["name"] == name
 
-    @each_named
+    @each_unique
     @pytest.mark.parametrize(("first", "second"), [("{} ", "{} "), ("{}", " {} "), (" {}", "{}")])
     @pytest.mark.asyncio
     async def test_surrounding_whitespace_does_not_make_it_another_name(
@@ -120,7 +125,7 @@ class TestTheName:
 
         assert response.status_code == 422, response.text
 
-    @each_named
+    @each_unique
     @pytest.mark.asyncio
     async def test_nor_does_it_on_a_rename(
         self, http: httpx.AsyncClient, db: Session, diver: User, named: Named
