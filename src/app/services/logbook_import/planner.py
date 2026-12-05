@@ -968,12 +968,13 @@ class _Planner:
         # name: the caller's contact, else one of this document's contacts, else the contact an
         # earlier string of the name made. Filled by `_plan_contacts`, which runs before anything
         # that references a contact.
-        self._contact_index: dict[tuple[str, ...], int] = {}
-        self._contact_aliases: dict[tuple[str, ...], uuid_pkg.UUID] = {}
-        # The same for people by name, plus the accounts the caller's people are connected to
-        # and the ones this document's have claimed so far - an account claims a person before
-        # a name does - and the accounts that have disconnected the caller. Filled by
-        # `_plan_people`, which runs before anything that references one.
+        self._contact_rows_by_name: dict[tuple[str, ...], int] = {}
+        self._contact_uuids_by_name: dict[tuple[str, ...], uuid_pkg.UUID] = {}
+        # The caller's people by name and the names this document's people have claimed so far,
+        # plus the accounts the caller's people are connected to and the ones this document's
+        # have claimed so far - an account claims a person before a name does - and the accounts
+        # that have disconnected the caller. Filled by `_plan_people`, which runs before anything
+        # that references one.
         self._person_index: dict[tuple[str, ...], int] = {}
         self._person_aliases: dict[tuple[str, ...], uuid_pkg.UUID] = {}
         self._connected_rows: dict[int, int] = {}
@@ -1708,15 +1709,15 @@ class _Planner:
         self._described_rows["contacts"] = self._own_rows(existing)
         # What a training-center string names first: the caller's contact of that name, the one
         # created first of several.
-        self._contact_index = {}
+        self._contact_rows_by_name = {}
         for row in sorted(stored, key=lambda row: (row.created_at, row.id)):
-            self._contact_index.setdefault(_key(_trimmed(row.members["name"])), row.id)
+            self._contact_rows_by_name.setdefault(_key(_trimmed(row.members["name"])), row.id)
         for contact in self._document.contacts:
             self._claim_document_uuid("contacts", contact)
             record = self._plan_contact(contact, existing, stored)
             self._records["contacts"][contact.uuid] = record
             if record.action is not Action.SKIP:
-                self._contact_aliases.setdefault(_key(_trimmed(contact.name)), record.source_uuid)
+                self._contact_uuids_by_name.setdefault(_key(_trimmed(contact.name)), record.source_uuid)
 
     def _plan_contact(
         self, contact: ImportContact, existing: dict[uuid_pkg.UUID, _ExistingRow], stored: Sequence[_Described]
@@ -1846,14 +1847,14 @@ class _Planner:
         if not name:
             return {}
         legacy_key = _key(name)
-        row_id = self._contact_index.get(legacy_key)
+        row_id = self._contact_rows_by_name.get(legacy_key)
         if row_id is not None:
             return {"contact_id": row_id}
-        owner = self._contact_aliases.get(legacy_key)
+        owner = self._contact_uuids_by_name.get(legacy_key)
         if owner is not None:
             return {"contact_uuid": owner}
         source_uuid = self._minted.mint("contacts", None)
-        self._contact_aliases[legacy_key] = source_uuid
+        self._contact_uuids_by_name[legacy_key] = source_uuid
         self._records["contacts"][source_uuid] = PlannedRecord(
             action=Action.CREATE,
             source_uuid=source_uuid,

@@ -139,7 +139,7 @@ async def read_contacts(
         Query(max_length=255, description="Case-insensitive substring match on the name or the address's city"),
     ] = None,
 ) -> dict:
-    """List the caller's contacts by name, two of one name oldest first.
+    """List the caller's contacts by name, two of one name in the order they were added.
 
     `search` matches a case-insensitive substring of the name or the city. Out-of-range
     pagination is clamped, not rejected.
