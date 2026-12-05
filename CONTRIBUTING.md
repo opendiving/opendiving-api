@@ -294,19 +294,21 @@ forced over the FIT files: `--force --parser-key fit`.
 
 ## Refreshing the vendored data files
 
-Two files under `src/app/data/` are built from public datasets and checked in, so that a self-hoster
-needs no account, no key and no outbound call for the features that read them:
+Three files under `src/app/data/` are built from public datasets and checked in, so that a
+self-hoster needs no account, no key and no outbound call for the features that read them:
 
 | File                         | Built by                          | Upstream                          | Licence       |
 | ---------------------------- | --------------------------------- | --------------------------------- | ------------- |
 | `commons_dive_sites.geojson` | `scripts/build_commons_bundle.py` | OpenDiving Commons, Natural Earth | **ODbL 1.0**  |
+| `listings.json`              | `scripts/build_listings.py`       | OpenStreetMap, Natural Earth      | **ODbL 1.0**  |
 | `marine_areas.geojson`       | `scripts/build_marine_areas.py`   | Natural Earth                     | public domain |
 
-Both are run **by hand, and by nothing else** — no CI job, no Makefile target, no schedule:
+All three are run **by hand, and by nothing else** — no CI job, no Makefile target, no schedule:
 
 ```bash
 export ENVIRONMENT=local SECRET_KEY=any-value-but-a-placeholder   # the Commons builder imports the app's match rule
 uv run python scripts/build_commons_bundle.py /path/to/opendiving-commons   # a clean checkout of its main
+uv run python scripts/build_listings.py   # asks Overpass once; a busy 502 is retried, one request at a time
 uv run python scripts/build_marine_areas.py
 ```
 
@@ -359,6 +361,20 @@ licences and the per-source attribution the API serves with every record — liv
 not beside it, because ODbL §4.2 requires the notice to travel within the data or its metadata. Do
 not strip it, and do not add records from a source whose terms are non-commercial or no-derivatives:
 the file is ODbL as a whole and cannot carry them.
+
+**The listings are re-run before every release too**, and their count is a floor rather than a pin:
+`tests/test_listings.py` fails below 3,000 listings, since a refresh moves the exact number every
+time. **A request to take a listing out** — from the business, or anyone it names — is answered
+whatever OpenStreetMap says: add its element to `scripts/listings_excluded.txt`, one per line in the
+form `node/123`, `way/123` or `relation/123` and nothing else, no name and no reason; rebuild; and
+open the pull request, which reaches the hosted instance within minutes of merging and a self-hosted
+copy at its next upgrade. OpenStreetMap may re-create the object under a new number, which brings it
+back: add that number too. A contact a diver already saved from the listing is theirs and stays.
+
+`listings.json` is an **ODbL Derivative Database** of OpenStreetMap as well. Its notice block names
+the licence, the credit the lookup serves with every listing, the Overpass query and endpoint it was
+built from, the snapshot's time, and Natural Earth as the source of country and region names. Do not
+strip it.
 
 ## Pull requests
 

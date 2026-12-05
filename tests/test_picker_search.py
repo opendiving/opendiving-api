@@ -10,11 +10,13 @@ DECISIONS.md).
 """
 
 import ast
+import importlib
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastcrud import PaginatedListResponse
 from sqlalchemy import Column, ColumnElement, String, select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -275,8 +277,9 @@ PAGINATED_LIST_ROUTES: dict[str, tuple[str, ...]] = {
 CLAMP_CALL = "page, items_per_page = clamp_pagination(page, items_per_page)"
 
 
-def _declares_a_paginated_response(function: ast.AsyncFunctionDef | ast.FunctionDef) -> bool:
-    """Whether one of `function`'s decorators sets `response_model=PaginatedListResponse[...]`."""
+def _declares_a_paginated_response(function: ast.AsyncFunctionDef | ast.FunctionDef, module: Any) -> bool:
+    """Whether one of `function`'s decorators sets `response_model=PaginatedListResponse[...]`, or
+    a model of `module`'s that extends it - a page carrying a member of its own beside the rows."""
     for decorator in function.decorator_list:
         if not isinstance(decorator, ast.Call):
             continue
@@ -285,7 +288,12 @@ def _declares_a_paginated_response(function: ast.AsyncFunctionDef | ast.Function
                 continue
             # `PaginatedListResponse[DiveRead]` parses as a subscript of the bare name.
             model = keyword.value.value if isinstance(keyword.value, ast.Subscript) else keyword.value
-            if isinstance(model, ast.Name) and model.id == "PaginatedListResponse":
+            if not isinstance(model, ast.Name):
+                continue
+            declared = getattr(module, model.id, None)
+            if model.id == "PaginatedListResponse" or (
+                isinstance(declared, type) and issubclass(declared, PaginatedListResponse)
+            ):
                 return True
     return False
 
@@ -302,10 +310,11 @@ def _discover_paginated_list_routes() -> dict[str, dict[str, ast.AsyncFunctionDe
     for path in sorted(V1_ROUTES_DIR.glob("*.py")):
         # Module level only: a route is always a top-level `def`, and descending would let
         # a nested helper stand in for one.
+        module = importlib.import_module(f"src.app.api.v1.{path.stem}")
         routes = {
             node.name: node
             for node in ast.parse(path.read_text()).body
-            if isinstance(node, ast.AsyncFunctionDef | ast.FunctionDef) and _declares_a_paginated_response(node)
+            if isinstance(node, ast.AsyncFunctionDef | ast.FunctionDef) and _declares_a_paginated_response(node, module)
         }
         if routes:
             discovered[path.name] = routes

@@ -57,7 +57,7 @@ def _square(code: str | None, name: str, west: float, east: float, south: float,
             fraction = step / _EDGE_VERTICES
             ring.append((start_lon + (end_lon - start_lon) * fraction, start_lat + (end_lat - start_lat) * fraction))
     ring.append(ring[0])
-    return build._Boundary(
+    return build.Boundary(
         code=code,
         name=name,
         min_lon=west,
@@ -130,18 +130,18 @@ class TestPlaceResolution:
             _square("EG", "South Sinai", 33.0, 34.0, 27.0, 28.0),
             _square("SA", "Tabuk", 34.15, 36.0, 27.0, 28.0),
         ]
-        record = build._Place(latitude=27.5, longitude=34.1)
+        record = build.Place(latitude=27.5, longitude=34.1)
 
-        build._resolve_places([record], admin_0, admin_1)
+        build.resolve_places([record], admin_0, admin_1)
 
         assert (record.country, record.region) == ("Egypt", "South Sinai")
 
     def test_no_region_in_the_resolved_country_is_null_rather_than_a_neighbours(self):
         admin_0 = [_square("EG", "Egypt", 33.0, 34.0, 27.0, 28.0)]
         admin_1 = [_square("SA", "Tabuk", 34.15, 36.0, 27.0, 28.0)]
-        record = build._Place(latitude=27.5, longitude=34.1)
+        record = build.Place(latitude=27.5, longitude=34.1)
 
-        build._resolve_places([record], admin_0, admin_1)
+        build.resolve_places([record], admin_0, admin_1)
 
         assert (record.country, record.region) == ("Egypt", None)
 
@@ -151,9 +151,9 @@ class TestPlaceResolution:
         rather than guessed, and the name is still the useful half."""
         admin_0 = [_square(None, "Somaliland", 43.0, 49.0, 8.0, 11.0)]
         admin_1 = [_square("SO", "Woqooyi Galbeed", 43.0, 49.0, 8.0, 11.0)]
-        record = build._Place(latitude=9.5, longitude=45.0)
+        record = build.Place(latitude=9.5, longitude=45.0)
 
-        build._resolve_places([record], admin_0, admin_1)
+        build.resolve_places([record], admin_0, admin_1)
 
         assert (record.country, record.country_code, record.region) == ("Somaliland", None, None)
 
@@ -244,13 +244,13 @@ class TestTheShapeTheRepositoryPublishes:
 
 class TestTheLocality:
     def test_the_finer_name_comes_first(self) -> None:
-        assert build.locality_name(build._Place(0, 0, country="Egypt", region="South Sinai")) == "South Sinai, Egypt"
+        assert build.locality_name(build.Place(0, 0, country="Egypt", region="South Sinai")) == "South Sinai, Egypt"
 
     def test_a_country_alone_is_a_locality(self) -> None:
-        assert build.locality_name(build._Place(0, 0, country="Egypt")) == "Egypt"
+        assert build.locality_name(build.Place(0, 0, country="Egypt")) == "Egypt"
 
     def test_neither_is_none(self) -> None:
-        assert build.locality_name(build._Place(0, 0)) is None
+        assert build.locality_name(build.Place(0, 0)) is None
 
     def test_a_record_already_placed_is_not_placed_again(self) -> None:
         placed = build.bundled(_PATH, _seed({"location": {"name": "Somewhere"}}))
@@ -549,7 +549,7 @@ class TestBuildingWithABatch:
     ) -> None:
         egypt = _square("EG", "Egypt", 30.0, 35.0, 25.0, 30.0)
         monkeypatch.setattr(build, "_fetch", lambda url: {"features": []})
-        monkeypatch.setattr(build, "_admin_0_boundaries", lambda document: [egypt])
+        monkeypatch.setattr(build, "admin_0_boundaries", lambda document: [egypt])
         checkout = self._checkout(tmp_path / "checkout", self._placed(_candidate("Aaa", "node/1", (40.0, 10.0))))
         batch = self._batch(tmp_path / "batch.json", _candidate("Bbb", "node/2", (33.5, 27.5)))
 

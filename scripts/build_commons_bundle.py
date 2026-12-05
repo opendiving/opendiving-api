@@ -145,7 +145,7 @@ Ring = tuple[tuple[float, float], ...]
 
 
 @dataclass(frozen=True, slots=True)
-class _Boundary:
+class Boundary:
     """One polygon of one admin area, with its bounding box for a cheap first test."""
 
     code: str | None
@@ -162,8 +162,9 @@ class _Boundary:
 
 
 @dataclass(slots=True)
-class _Place:
-    """A record with no locality of its own, on its way to having one."""
+class Place:
+    """A point with no locality of its own, on its way to having one: a Commons record's here,
+    a listing's in `build_listings.py`, so the two name the same country for one place."""
 
     latitude: float
     longitude: float
@@ -357,7 +358,7 @@ def _ring(coordinates: list[Any]) -> Ring:
     return tuple((float(point[0]), float(point[1])) for point in coordinates)
 
 
-def _boundaries_of(code: str | None, name: str, geometry: dict[str, Any]) -> Iterator[_Boundary]:
+def _boundaries_of(code: str | None, name: str, geometry: dict[str, Any]) -> Iterator[Boundary]:
     polygons = [geometry["coordinates"]] if geometry["type"] == "Polygon" else geometry["coordinates"]
     for polygon in polygons:
         rings = tuple(ring for ring in (_ring(ring) for ring in polygon) if ring)
@@ -365,7 +366,7 @@ def _boundaries_of(code: str | None, name: str, geometry: dict[str, Any]) -> Ite
             continue
         longitudes = [longitude for longitude, _ in rings[0]]
         latitudes = [latitude for _, latitude in rings[0]]
-        yield _Boundary(
+        yield Boundary(
             code=code,
             name=name,
             min_lon=min(longitudes),
@@ -376,7 +377,7 @@ def _boundaries_of(code: str | None, name: str, geometry: dict[str, Any]) -> Ite
         )
 
 
-def _smallest_first(boundaries: list[_Boundary]) -> list[_Boundary]:
+def _smallest_first(boundaries: list[Boundary]) -> list[Boundary]:
     """Ordered so that the first part containing a point is the most specific one holding it.
 
     An enclave has to beat the country around it - Lesotho over South Africa, Vatican City
@@ -399,8 +400,8 @@ def _iso_a2(value: Any) -> str | None:
     return value if isinstance(value, str) and value and value != "-99" else None
 
 
-def _admin_0_boundaries(document: dict[str, Any]) -> list[_Boundary]:
-    boundaries: list[_Boundary] = []
+def admin_0_boundaries(document: dict[str, Any]) -> list[Boundary]:
+    boundaries: list[Boundary] = []
     for feature in document["features"]:
         properties = feature["properties"]
         name = properties.get("NAME_EN")
@@ -410,8 +411,8 @@ def _admin_0_boundaries(document: dict[str, Any]) -> list[_Boundary]:
     return _smallest_first(boundaries)
 
 
-def _admin_1_boundaries(document: dict[str, Any]) -> list[_Boundary]:
-    boundaries: list[_Boundary] = []
+def admin_1_boundaries(document: dict[str, Any]) -> list[Boundary]:
+    boundaries: list[Boundary] = []
     for feature in document["features"]:
         properties = feature["properties"]
         # `name_en`, never `name`. They differ on 1,265 of the 4,596 features: the unit
@@ -442,7 +443,7 @@ def _ring_contains(ring: Ring, longitude: float, latitude: float) -> bool:
     return inside
 
 
-def _contains(boundary: _Boundary, longitude: float, latitude: float) -> bool:
+def _contains(boundary: Boundary, longitude: float, latitude: float) -> bool:
     if not (boundary.min_lon <= longitude <= boundary.max_lon and boundary.min_lat <= latitude <= boundary.max_lat):
         return False
     if not _ring_contains(boundary.rings[0], longitude, latitude):
@@ -450,7 +451,7 @@ def _contains(boundary: _Boundary, longitude: float, latitude: float) -> bool:
     return not any(_ring_contains(hole, longitude, latitude) for hole in boundary.rings[1:])
 
 
-def _nearest_within(boundaries: list[_Boundary], longitude: float, latitude: float) -> _Boundary | None:
+def _nearest_within(boundaries: list[Boundary], longitude: float, latitude: float) -> Boundary | None:
     """The closest boundary within `_NEAREST_LIMIT_KM`, measured vertex-to-point.
 
     Vertex-to-point over-states the true distance to a polygon - a point off a long straight
@@ -462,7 +463,7 @@ def _nearest_within(boundaries: list[_Boundary], longitude: float, latitude: flo
     # match. Clamped because it goes to infinity at the pole itself.
     longitude_margin = latitude_margin / max(math.cos(math.radians(latitude)), 0.01)
 
-    best: _Boundary | None = None
+    best: Boundary | None = None
     best_distance = _NEAREST_LIMIT_KM
     for boundary in boundaries:
         if not (
@@ -479,7 +480,7 @@ def _nearest_within(boundaries: list[_Boundary], longitude: float, latitude: flo
     return best
 
 
-def _resolve(boundaries: list[_Boundary], longitude: float, latitude: float) -> _Boundary | None:
+def _resolve(boundaries: list[Boundary], longitude: float, latitude: float) -> Boundary | None:
     """Containment first, then nearest within 50 km, then nothing.
 
     The second rule is not an optimisation. Dive sites are in water and admin polygons are
@@ -493,7 +494,7 @@ def _resolve(boundaries: list[_Boundary], longitude: float, latitude: float) -> 
     return _nearest_within(boundaries, longitude, latitude)
 
 
-def _resolve_places(records: list[_Place], admin_0: list[_Boundary], admin_1: list[_Boundary]) -> None:
+def resolve_places(records: list[Place], admin_0: list[Boundary], admin_1: list[Boundary]) -> None:
     """Fill `country_code`, `country` and `region` in place. Any of the three may stay null.
 
     **Admin-0 is resolved first and admin-1 is then restricted to that country.** The two
@@ -508,7 +509,7 @@ def _resolve_places(records: list[_Place], admin_0: list[_Boundary], admin_1: li
     others - therefore resolves to a country name and no region, since there is no code to
     restrict admin-1 by. That is the conservative answer and the hint reads fine without it.
     """
-    by_country: dict[str, list[_Boundary]] = {}
+    by_country: dict[str, list[Boundary]] = {}
     for boundary in admin_1:
         if boundary.code is not None:
             by_country.setdefault(boundary.code, []).append(boundary)
@@ -528,16 +529,16 @@ def _resolve_places(records: list[_Place], admin_0: list[_Boundary], admin_1: li
 # -------------- output --------------
 
 
-def locality_name(place: _Place) -> str | None:
+def locality_name(place: Place) -> str | None:
     """`region, country`, in English, and never an ISO code: this is a place's own name."""
     return ", ".join(part for part in (place.region, place.country) if part) or None
 
 
-def _place_records(records: list[dict[str, Any]], admin_0: list[_Boundary], admin_1: list[_Boundary]) -> None:
+def _place_records(records: list[dict[str, Any]], admin_0: list[Boundary], admin_1: list[Boundary]) -> None:
     """Give every record that names no locality the one Natural Earth resolves, if it does."""
     unplaced = [record for record in records if "location" not in record["properties"]]
-    places = [_Place(record["geometry"]["coordinates"][1], record["geometry"]["coordinates"][0]) for record in unplaced]
-    _resolve_places(places, admin_0, admin_1)
+    places = [Place(record["geometry"]["coordinates"][1], record["geometry"]["coordinates"][0]) for record in unplaced]
+    resolve_places(places, admin_0, admin_1)
     for record, place in zip(unplaced, places, strict=True):
         if (name := locality_name(place)) is not None:
             record["properties"]["location"] = {"name": name}
@@ -691,9 +692,9 @@ def main(argv: list[str] | None = None) -> int:
     if any("location" not in record["properties"] for record in records):
         try:
             print(f"Fetching {ADMIN_0_URL} ...", file=sys.stderr)
-            admin_0 = _admin_0_boundaries(_fetch(ADMIN_0_URL))
+            admin_0 = admin_0_boundaries(_fetch(ADMIN_0_URL))
             print(f"Fetching {ADMIN_1_URL} ...", file=sys.stderr)
-            admin_1 = _admin_1_boundaries(_fetch(ADMIN_1_URL))
+            admin_1 = admin_1_boundaries(_fetch(ADMIN_1_URL))
         except (urllib.error.URLError, OSError, ValueError, KeyError) as exc:
             print(f"upstream fetch failed: {exc}", file=sys.stderr)
             return 1

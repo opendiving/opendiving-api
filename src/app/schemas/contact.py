@@ -4,6 +4,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, Any, ClassVar
 
+from fastcrud import PaginatedListResponse
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from ..core.schemas import (
@@ -14,7 +15,7 @@ from ..core.schemas import (
     StoredVocabulary,
     Trimmed,
 )
-from .link import LinksRead, LinksUpdate, LinksWrite
+from .link import LinkRead, LinksRead, LinksUpdate, LinksWrite
 from .location import Latitude, Longitude, WholeCoordinatePair
 
 # DiveJSON §6.18's bounds, and the widths of the columns behind them.
@@ -336,3 +337,35 @@ class ContactLookupItem(PublicUUIDSchema):
 
     name: str
     address: ContactAddressRead | None = None
+
+
+class ContactListing(BaseModel):
+    """A listing: a dive centre, shop or club as OpenStreetMap publishes it, offered beside the
+    diver's own contacts. No uuid, since it is no record of anyone's; its members are the ones a
+    contact's create takes, so a client makes a contact by copying all of them but `attribution`."""
+
+    name: Annotated[str, Field(description="The business's name")]
+    roles: Annotated[
+        list[StoredVocabulary],
+        Field(default_factory=list, description="What the business is, in the contact roles' vocabulary"),
+    ]
+    phone: Annotated[str | None, Field(default=None, description="Phone number")]
+    email: Annotated[str | None, Field(default=None, description="Email address")]
+    links: Annotated[list[LinkRead], Field(default_factory=list, description="The business's website, at most one")]
+    address: Annotated[
+        ContactAddressRead | None, Field(default=None, description="Postal address; present only with a country")
+    ]
+    latitude: Annotated[float, Field(description="Latitude of the business in decimal degrees")]
+    longitude: Annotated[float, Field(description="Longitude of the business in decimal degrees")]
+    attribution: Annotated[
+        str, Field(description="The credit to show with the listing, as `[text](url)`, OpenStreetMap's")
+    ]
+
+
+class ContactLookupPage(PaginatedListResponse[ContactLookupItem]):
+    """`GET /contacts/lookup`: a page of the caller's contacts, and the listings that follow them."""
+
+    listings: Annotated[
+        list[ContactListing],
+        Field(default_factory=list, description="Listings from OpenStreetMap the search finds, best first"),
+    ]

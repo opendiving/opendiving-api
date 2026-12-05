@@ -5402,6 +5402,10 @@ The tripwire is the count: `tests/test_commons_bundle.py` pins the exact number,
 fails loudly, and a shrinking pool is usually a broken reader. It is pinned in that test and the
 4,268 above; move both together.
 
+`src/app/data/listings.json`, OpenStreetMap's dive businesses, is refreshed the same way and on the
+same occasion. Its count is a floor of 3,000 in `tests/test_listings.py`, not a pin, as every
+refresh moves it; a request to take a listing out is answered by `scripts/listings_excluded.txt`.
+
 ## The Commons: Three ODbL obligations, and how each is met
 
 The Commons is a Derivative Database of OpenStreetMap under ODbL §4.4(b). §4.4 share-alike: the
@@ -5410,6 +5414,10 @@ file's notice block and in `README.md`. §4.2 notices travel in the data: that b
 `GET /commons/dive-sites` repeats it. §4.6 access: a copy redistributes the bundle unaltered with
 its script beside it; the primary, which alters the database and uses it publicly, offers it through
 that route and the repository.
+
+`src/app/data/listings.json` is a Derivative Database of OpenStreetMap too, met the same ways: the
+carve-out in its notice block and `README.md`, the notice, the query and the snapshot inside the
+file, and its script beside it. The lookup puts the credit on every listing it answers.
 
 Public-domain sources enter as they are: NOAA's two sanctuaries, US federal works, and the Florida
 register, whose metadata the repository carries. A CC BY source waits for a waiver: ODbL 4.7(b)
@@ -7053,6 +7061,17 @@ A dive, a course, a certification, a service record and a trip part carry a cont
 trip family's single reads are keyed under the user like its list, so one per-user sweep reaches the
 trips whose parts named the contact. A rename reaches no host's cache: reads carry the uuid, never a
 summary.
+
+## Listings are a member beside the lookup's page, read from a vendored file
+
+`GET /contacts/lookup` answers OpenStreetMap's dive centres, shops and clubs in `listings`, beside
+`data`, after the caller's last page. A row of `data` is a contact with a uuid a form holds, and the
+phone decodes every row that way; a listing has no uuid and is no record. The file is built by hand
+before each release (`scripts/build_listings.py`), as the Commons bundle is, since the text typed
+into a contact's name can be "Grandma's house" and must not leave the instance. *Rejected:* listing
+rows in `data` under a discriminator, which makes a never-null member nullable; a second route the
+picker calls beside the lookup, against one response per picker feed; Photon through the place
+search, which sends every typed name out and holds no phone or email.
 
 ## A connection shows each side the other, and only consent or an import makes one
 

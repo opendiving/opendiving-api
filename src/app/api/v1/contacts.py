@@ -8,7 +8,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...api.dependencies import fetch_owned_or_raise, get_current_user
 from ...core.db.database import async_get_db
-from ...core.exceptions.http_exceptions import DuplicateValueException, NotFoundException
+from ...core.exceptions.http_exceptions import (
+    DuplicateValueException,
+    NotFoundException,
+    UnprocessableEntityException,
+)
 from ...core.utils.cache import cache
 from ...core.utils.owned_resource_cache import OwnedResourceCache
 from ...core.utils.pagination import ItemsPerPageQuery, PageQuery, clamp_pagination
@@ -23,6 +27,7 @@ from ...schemas.contact import (
     ContactCreate,
     ContactCreateInternal,
     ContactLookupItem,
+    ContactLookupPage,
     ContactRead,
     ContactReadInternal,
     ContactUpdateRequest,
@@ -38,6 +43,8 @@ from ...services.cache_invalidation import (
     invalidate_gear_caches,
     invalidate_trip_caches,
 )
+from ...services.listings import load_listings
+from ...services.listings import matching as matching_listings
 from ..idempotency import IdempotentCreate
 
 router = APIRouter(tags=["contacts"])
@@ -178,8 +185,18 @@ async def _lookup_contacts(
     search: str | None,
     until: datetime | None,
     uuids: list[uuid_pkg.UUID] | None,
+    latitude: float | None = None,
+    longitude: float | None = None,
+    listings_only: bool = False,
 ) -> dict:
-    """A page of `GET /contacts/lookup`. Reached only after the route has authorized the caller."""
+    """A page of `GET /contacts/lookup`. Reached only after the route has authorized the caller.
+
+    The listings follow the caller's last page, so they are read only where `has_more` is false,
+    and alone where `listings_only` skips the contacts."""
+    position = None if latitude is None or longitude is None else (latitude, longitude)
+    if listings_only:
+        alone = paginated_response(crud_data={"data": [], "total_count": 0}, page=page, items_per_page=items_per_page)
+        return {**alone, "listings": matching_listings(search, position, load_listings())}
     conditions: tuple[Any, ...] = (
         _contact_cache.search_conditions(user_id=user_id, term=search) if search else (Contact.user_id == user_id,)
     )
@@ -201,13 +218,16 @@ async def _lookup_contacts(
         for row in data["data"]
     ]
     response: dict[str, Any] = paginated_response(crud_data=data, page=page, items_per_page=items_per_page)
+    response["listings"] = [] if response["has_more"] else matching_listings(search, position, load_listings())
     return response
 
 
-_lookup = _contact_cache.lookup(_lookup_contacts)
+# The listings' order depends on the position and the rows on `listings_only`, so both are part of the
+# key. The listings are the same for every caller, but the page they follow is the caller's.
+_lookup = _contact_cache.lookup(_lookup_contacts, also_keyed_on=("latitude", "longitude", "listings_only"))
 
 
-@router.get("/contacts/lookup", response_model=PaginatedListResponse[ContactLookupItem])
+@router.get("/contacts/lookup", response_model=ContactLookupPage)
 async def lookup_contacts(
     request: Request,
     current_user: Annotated[dict, Depends(get_current_user)],
@@ -217,15 +237,50 @@ async def lookup_contacts(
     items_per_page: ItemsPerPageQuery = 10,
     search: Annotated[
         str | None,
-        Query(max_length=255, description="Case-insensitive substring match on the name or the address's city"),
+        Query(
+            max_length=255,
+            description="Case-insensitive substring match on the name or the address's city, of the caller's "
+            "contacts and of the listings that follow them",
+        ),
     ] = None,
+    latitude: Annotated[
+        float | None,
+        Query(ge=-90, le=90, description="With `search`, the listings near this position come first"),
+    ] = None,
+    longitude: Annotated[float | None, Query(ge=-180, le=180, description="Longitude of that position")] = None,
+    listings_only: Annotated[
+        bool, Query(description="With `search`, answer the listings alone, with no contacts of the caller's")
+    ] = False,
 ) -> dict:
     """The caller's contacts as a picker lists them: uuid, name and address, the contact that
     ran a dive at or before `until` most recently first, then contacts no such dive names,
-    newest created first.
+    newest created first. `search` matches what `GET /contacts` matches. Out-of-range
+    pagination is clamped.
 
-    `search` matches what `GET /contacts` matches. Out-of-range pagination is clamped.
+    `listings` holds the listings the search finds: dive centres, dive shops and dive clubs as
+    OpenStreetMap publishes them, offered to make a contact from. A listing is nobody's record and
+    the same for every caller, has no uuid, and carries the members a contact's create takes, so
+    copying every member but `attribution` into `POST /contact` makes a contact of it. It is
+    empty unless `search`, trimmed, holds at least two characters and this page is where the
+    caller's contacts end (`has_more` is false); it holds at most 10 listings and is not paged.
+    A listing matches when the search, ignoring case and accents, is found in its name or its
+    city. Where `latitude` and `longitude` are sent, listings within 100 km come first; then a
+    name equal to the search, starting with it, containing it, and a match on the city alone;
+    then nearer first; then by name. The position is sent whole: one coordinate alone is a 422.
+
+    `listings_only=true` answers the listings alone, with `data` empty. Without a `search` it is
+    a 422.
+
+    The listings are a Derivative Database of OpenStreetMap under the Open Database License 1.0,
+    © OpenStreetMap contributors; each carries the credit to show beside it in `attribution`.
+    Answers may be up to a minute old.
     """
+    if (latitude is None) != (longitude is None):
+        raise UnprocessableEntityException("latitude and longitude must be sent together")
+    # Only a search orders by the position, so any other request keeps one key whatever it sent.
+    searched = bool((search or "").strip())
+    if listings_only and not searched:
+        raise UnprocessableEntityException("listings_only needs a search")
     page, items_per_page = clamp_pagination(page, items_per_page)
     return await _lookup(
         request,
@@ -236,6 +291,9 @@ async def lookup_contacts(
         search=search,
         until=until,
         uuids=None,
+        latitude=latitude if searched else None,
+        longitude=longitude if searched else None,
+        listings_only=listings_only,
     )
 
 
