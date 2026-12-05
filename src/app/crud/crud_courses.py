@@ -91,8 +91,8 @@ async def get_courses_page(
     Hand-written for `_LIST_ORDER`, exactly as `get_certifications_page` is - and here the
     *searched* branch needs it too, which is what makes this one query rather than two.
     `core/utils/search.py::search_multi` would serve the search branch otherwise, but it
-    builds a bare `.desc()`/`.asc()` from a single `sort_column`, so neither the null
-    placement nor the `uuid` tie-break is reachable through it. `get_trips_page` is the
+    builds a bare `.desc()`/`.asc()` per sort column, so the null placement is not
+    reachable through it. `get_trips_page` is the
     third of these, for an ordering `search_multi` cannot express at all - a trip's
     earliest start is an aggregate over another table rather than a column.
 

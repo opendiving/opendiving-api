@@ -55,9 +55,8 @@ class OwnedResourceCache[InternalT, PublicT]:
       ordering. `GET /courses` sorts `start_date DESC NULLS LAST` with a `uuid` tie-break,
       and no path through this factory can produce it - `get_multi` and
       `core/utils/search.py::search_multi` both resolve a sort column to a bare `desc()`,
-      with no `nullslast()` reachable and (in `search_multi`'s case) only one sort column by
-      signature. So one hand-written `select()` serves both its searched and unsearched
-      branches. Like `trips.py` it still constructs one of these for the key shapes.
+      with no `nullslast()` reachable. So one hand-written `select()` serves both its
+      searched and unsearched branches. Like `trips.py` it still constructs one of these for the key shapes.
     - `passkeys.py` - the first of those that opt out for the opposite reason: not
       *enriched*, not cached at all. `GET /user/passkeys` is unpaginated and returns the
       handful of rows registration lets an account accumulate, and nothing anywhere embeds a

@@ -104,11 +104,11 @@ async def write_contact(
     """Create a contact - a dive center, a school, a shop, a place stayed at - for the
     authenticated user.
 
-    A name the caller already has on another contact is taken: two contacts may share a
-    name. `roles` is a set in any order and comes back in vocabulary order with duplicates
-    folded; it may be empty. `links` keep their order, at most 20, an address named twice
-    kept once; each is an absolute http or https address with no whitespace. `address` is
-    optional, and when present needs its `country`. `latitude` and `longitude` are optional
+    Two of the caller's contacts may share a name. `roles` is a set in any order and comes
+    back in vocabulary order with duplicates folded; it may be empty. `links` keep their
+    order, at most 20, an address named twice kept once; each is an absolute http or https
+    address with no whitespace. `address` is optional, and when present needs its
+    `country`. `latitude` and `longitude` are optional
     and come together, or the create is a 422. `external_ids` are the contact's entries in
     registries outside the logbook, such as the `openstreetmap` entry of a listing from
     `GET /contacts/lookup`; an entry named twice is kept once, and an identifier not of its
@@ -345,7 +345,7 @@ async def patch_contact(
 ) -> dict[str, str]:
     """Partially update a contact; omitted fields are left untouched.
 
-    404 unless the caller owns it. A name another of the caller's contacts holds is taken.
+    404 unless the caller owns it. Two of the caller's contacts may share a name.
     An explicit `null` clears the phone, the email or the address; naming `address` replaces
     the stored one whole. `roles` replaces the set, `links` the list and `external_ids` the
     registry entries, which cannot be `null`. `latitude` and `longitude` are named together or

@@ -5094,11 +5094,11 @@ per-field 422 from a schema and a flat `{"detail": ...}` from a handler.
 
 `GET /courses` sorts `start_date DESC NULLS LAST` with a `uuid` tie-break, and no path through
 `OwnedResourceCache` produces it: `get_multi`'s `sort_orders` is `'asc'`/`'desc'` with no null
-placement, and `core/utils/search.py::search_multi` builds a bare `.desc()`/`.asc()` from a single
-`sort_column`. So `crud_courses.get_courses_page` is one hand-written `select()` serving both
-branches, searched and unsearched — unlike the resources that leave the factory for an enrichment,
-and unlike `get_certifications_page`, which needs it for one branch. `get_trips_page` is the third,
-for an ordering `search_multi` cannot reach at all. `OwnedResourceCache`'s docstring records the
+placement, and `core/utils/search.py::search_multi` builds a bare `.desc()`/`.asc()` per sort
+column. So `crud_courses.get_courses_page` is one hand-written `select()` serving both branches,
+searched and unsearched — unlike the resources that leave the factory for an enrichment, and unlike
+`get_certifications_page`, which needs it for one branch. `get_trips_page` is the third, for an
+ordering `search_multi` cannot reach at all. `OwnedResourceCache`'s docstring records the
 distinction.
 
 A `planned` course has no dates; under Postgres's default `NULLS FIRST` a diver with two planned
