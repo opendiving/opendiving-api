@@ -73,7 +73,7 @@ from tests.test_logbook_import_batch import _logbook as _what_is_stored
 pytestmark = pytest.mark.skipif(not db_available(), reason="No database connection available")
 
 # The digest `_shape_digest` answers at `REVIEW_SHAPE`. It moves with the number, on purpose.
-EMBEDDED_SHAPE = "93440281c918f69d8375c4dcb770fa1d2dd14e59a6b8225a83addf456efb8b8b"
+EMBEDDED_SHAPE = "7ee3100d23cf46ab5a3fd1604120ea6606267a819318146412d8323366ba9cea"
 
 FIXTURES = Path(__file__).parent / "fixtures" / "dive_files"
 OCEAN_FIT = (FIXTURES / "suunto-ocean-2026.fit").read_bytes()
@@ -1302,7 +1302,7 @@ class TestTheShapeOfWhatIsStored:
         """A review is served as it was stored, so a change to a schema it embeds reaches rows no
         deploy rewrites. If this fails, bump `REVIEW_SHAPE`, make the call on the stored rows -
         migrate them or retire them - and only then write the new digest and number here."""
-        assert (REVIEW_SHAPE, _shape_digest()) == (4, EMBEDDED_SHAPE)
+        assert (REVIEW_SHAPE, _shape_digest()) == (5, EMBEDDED_SHAPE)
 
     def test_a_change_of_wording_moves_nothing(self) -> None:
         first = _without_docs({"title": "A", "description": "x", "examples": [1], "properties": {"title": {}}})
