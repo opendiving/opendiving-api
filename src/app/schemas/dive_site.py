@@ -103,13 +103,13 @@ def validate_depth_range(depth_from: float | None, depth_to: float | None) -> No
 
 
 class ExternalId(BaseModel):
-    """The site's entry in a registry outside the logbook - DiveJSON §6.10a's External Id,
-    without the `extensions` this app stores nowhere.
+    """A site's or a contact's entry in a registry outside the logbook - DiveJSON §6.10a's
+    External Id, without the `extensions` this app stores nowhere.
 
     An open list rather than a member per registry: a registry is named as a producer key
     is, the ones the format names hold their identifiers to its form, and any other is
     carried as written. Two sites may share an entry - a registry's object can be coarser
-    than a diver's sites - so nothing makes one unique across a logbook.
+    than a diver's sites - and two contacts may, so nothing makes one unique across a logbook.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -122,7 +122,7 @@ class ExternalId(BaseModel):
     identifier: Annotated[
         str,
         StringConstraints(min_length=1, max_length=IDENTIFIER_MAX),
-        Field(examples=["node/313862678"], description="The registry's own identifier for the place"),
+        Field(examples=["node/313862678"], description="The registry's own identifier for the place or the party"),
     ]
 
     @property
@@ -147,7 +147,7 @@ class ExternalIdRead(BaseModel):
 
 def canonical_external_ids(entries: Iterable[ExternalId]) -> list[ExternalId]:
     """One entry per registry and identifier, compared exactly, the first kept - §3's rule
-    beside rule 7. The format lets two sites share an entry; one site naming it twice says
+    beside rule 7. The format lets two records share an entry; one record naming it twice says
     nothing more."""
     seen: set[tuple[str, str]] = set()
     kept: list[ExternalId] = []

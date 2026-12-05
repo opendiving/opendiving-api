@@ -153,8 +153,7 @@ def create_curated_site(db: Session, *, name: str | None = None, **values: Any) 
 
 
 def create_contact(db: Session, user: models.User, *, roles: list[str] | None = None) -> models.Contact:
-    """A contact of this user's, named uniquely because `ux_contact_user_id_name_lower`
-    would refuse a second run's row of the same name."""
+    """A contact of this user's, named uniquely so a test finding one by name finds this one."""
     return _persist(
         db,
         models.Contact(user_id=user.id, name=f"Blue Ocean {uuid7().hex[-8:]}", roles=roles or ["dive_center"]),

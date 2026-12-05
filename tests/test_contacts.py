@@ -3,16 +3,18 @@ references to it.
 
 House style per `test_courses.py`: the routes with their collaborators stubbed and the
 assertions on what they hand them, plus a Postgres-guarded tail for what only the database
-settles - the case-insensitive name index, the address constraint, and the `ON DELETE SET
-NULL` on every reference.
+settles - two contacts of one name, the address constraint, the registry entries round trip,
+and the `ON DELETE SET NULL` on every reference.
 """
 
+import uuid as uuid_pkg
 from datetime import UTC, date, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pydantic import BaseModel, ValidationError
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
@@ -24,11 +26,11 @@ from src.app.api.v1 import courses as courses_module
 from src.app.api.v1 import dives as dives_module
 from src.app.api.v1 import gear_service as gear_service_module
 from src.app.api.v1 import trips as trips_module
-from src.app.core.exceptions.http_exceptions import DuplicateValueException, UnprocessableEntityException
+from src.app.core.exceptions.http_exceptions import UnprocessableEntityException
 from src.app.crud.crud_contacts import (
-    contact_name_exists,
     crud_contacts,
     get_contact_uuids_by_ids,
+    identifiers_on_contacts,
     resolve_contact_id_for_user,
     resolve_contact_ids_for_user,
 )
@@ -129,7 +131,7 @@ class TestTheWriteSchema:
         with pytest.raises(ValidationError):
             ContactCreate.model_validate({"name": "Blue Ocean", "address_country": "Egypt"})
 
-    @pytest.mark.parametrize("field", ["name", "roles", "notes"])
+    @pytest.mark.parametrize("field", ["name", "roles", "external_ids", "notes"])
     def test_a_patch_may_not_null_a_not_null_column(self, field: str) -> None:
         with pytest.raises(ValidationError, match="cannot be null"):
             ContactUpdateRequest.model_validate({field: None})
@@ -172,6 +174,22 @@ class TestTheWriteSchema:
 
         assert values.model_dump(exclude_unset=True) == {"latitude": None, "longitude": None}
 
+    @pytest.mark.parametrize("schema", [ContactCreate, ContactUpdateRequest])
+    def test_registry_entries_are_held_to_their_form_and_kept_once(self, schema: type[BaseModel]) -> None:
+        entry = {"registry": "openstreetmap", "identifier": "node/33755515"}
+        body: dict[str, Any] = {
+            "name": "Blue Ocean",
+            "external_ids": [entry, entry, {"registry": "x", "identifier": "1"}],
+        }
+
+        written = schema.model_validate(body).model_dump()["external_ids"]
+
+        assert written == [entry, {"registry": "x", "identifier": "1"}]
+        with pytest.raises(ValidationError, match="openstreetmap identifier"):
+            schema.model_validate(
+                {"name": "Blue Ocean", "external_ids": [{"registry": "openstreetmap", "identifier": "33755515"}]}
+            )
+
     def test_the_position_is_flat_on_the_way_in(self) -> None:
         """As a dive site's pin is: a nested object is a member this body does not have."""
         with pytest.raises(ValidationError):
@@ -210,13 +228,11 @@ class TestTheReadShape:
 def route_collaborators(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     stubs: dict[str, Any] = {
         "owned": AsyncMock(return_value=_internal_contact()),
-        "exists": AsyncMock(return_value=False),
         "create": AsyncMock(return_value=_internal_contact()),
         "update": AsyncMock(),
         "delete": AsyncMock(),
     }
     monkeypatch.setattr(contacts_module, "_get_owned_contact", stubs["owned"])
-    monkeypatch.setattr(contacts_module, "contact_name_exists", stubs["exists"])
     monkeypatch.setattr(contacts_module.crud_contacts, "create", stubs["create"])
     monkeypatch.setattr(contacts_module.crud_contacts, "update", stubs["update"])
     monkeypatch.setattr(contacts_module.crud_contacts, "delete", stubs["delete"])
@@ -235,18 +251,30 @@ def route_collaborators(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
 class TestTheRoutes:
     @pytest.mark.asyncio
-    async def test_a_repeated_name_is_a_422(self, route_collaborators: dict[str, Any]) -> None:
-        route_collaborators["exists"].return_value = True
+    async def test_a_create_stores_the_registry_entries(self, route_collaborators: dict[str, Any]) -> None:
+        entry = {"registry": "openstreetmap", "identifier": "node/33755515"}
+        await contacts_module.write_contact(
+            request=MagicMock(),
+            contact=ContactCreate.model_validate({"name": "Blue Ocean", "external_ids": [entry]}),
+            current_user=_current_user(),
+            db=AsyncMock(),
+        )
 
-        with pytest.raises(DuplicateValueException):
-            await contacts_module.write_contact(
-                request=MagicMock(),
-                contact=ContactCreate.model_validate({"name": "blue ocean"}),
-                current_user=_current_user(),
-                db=AsyncMock(),
-            )
+        stored = route_collaborators["create"].await_args.kwargs["object"]
+        assert stored.model_dump()["external_ids"] == [entry]
 
-        route_collaborators["create"].assert_not_awaited()
+    @pytest.mark.asyncio
+    async def test_naming_the_registry_entries_replaces_them_whole(self, route_collaborators: dict[str, Any]) -> None:
+        await contacts_module.patch_contact(
+            request=MagicMock(),
+            uuid=uuid7(),
+            values=ContactUpdateRequest.model_validate({"external_ids": []}),
+            current_user=_current_user(),
+            db=AsyncMock(),
+        )
+
+        assert route_collaborators["update"].await_args.kwargs["object"] == {"external_ids": []}
+        route_collaborators["invalidate_contact_caches"].assert_awaited_once_with(USER_ID)
 
     @pytest.mark.asyncio
     async def test_a_create_stores_the_address_flat(self, route_collaborators: dict[str, Any]) -> None:
@@ -331,22 +359,6 @@ class TestTheRoutes:
             "invalidate_trip_caches",
         ):
             route_collaborators[name].assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_renaming_onto_another_contact_is_a_422(self, route_collaborators: dict[str, Any]) -> None:
-        route_collaborators["exists"].return_value = True
-
-        with pytest.raises(DuplicateValueException):
-            await contacts_module.patch_contact(
-                request=MagicMock(),
-                uuid=uuid7(),
-                values=ContactUpdateRequest.model_validate({"name": "Gear Hub"}),
-                current_user=_current_user(),
-                db=AsyncMock(),
-            )
-
-        assert route_collaborators["exists"].await_args.kwargs["exclude_id"] == 5
-        route_collaborators["update"].assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_an_empty_patch_writes_and_drops_nothing(self, route_collaborators: dict[str, Any]) -> None:
@@ -569,18 +581,86 @@ class TestTheOtherHosts:
 @pytest.mark.skipif(not db_available(), reason="No database connection available")
 class TestTheDatabase:
     @pytest.mark.asyncio
-    async def test_a_name_is_unique_per_diver_case_insensitively(
-        self, db: Session, async_db: AsyncSession, diver: User, other_diver: User
+    async def test_two_contacts_may_share_a_name(
+        self, monkeypatch: pytest.MonkeyPatch, async_db: AsyncSession, diver: User
     ) -> None:
-        mine = create_contact(db, diver)
+        """Through the routes: two creates of one name both succeed, and so does a rename onto a
+        name another contact holds."""
+        monkeypatch.setattr(contacts_module, "invalidate_contact_caches", AsyncMock())
+        current_user = {"id": diver.id, "uuid": diver.uuid, "username": diver.username, "is_superuser": False}
+        name = f"Boss Frog's {uuid7().hex[-8:]}"
 
-        assert await contact_name_exists(async_db, user_id=diver.id, name=mine.name.upper())
-        assert not await contact_name_exists(async_db, user_id=other_diver.id, name=mine.name)
-        assert not await contact_name_exists(async_db, user_id=diver.id, name=mine.name, exclude_id=mine.id)
-        db.add(Contact(user_id=diver.id, name=mine.name.lower()))
-        with pytest.raises(IntegrityError, match="ux_contact_user_id_name_lower"):
-            db.commit()
-        db.rollback()
+        async def create(name: str) -> Any:
+            return await contacts_module.write_contact(
+                request=MagicMock(),
+                contact=ContactCreate.model_validate({"name": name}),
+                current_user=current_user,
+                db=async_db,
+            )
+
+        first, second = await create(name), await create(name.upper())
+        other = await create("Somewhere else")
+        await contacts_module.patch_contact(
+            request=MagicMock(),
+            uuid=other.uuid,
+            values=ContactUpdateRequest.model_validate({"name": name}),
+            current_user=current_user,
+            db=async_db,
+        )
+
+        rows = (await async_db.execute(select(Contact.uuid).where(Contact.user_id == diver.id))).scalars().all()
+        assert {first.uuid, second.uuid, other.uuid} <= set(rows)
+        named = await async_db.execute(
+            select(Contact.uuid).where(Contact.user_id == diver.id, func.lower(Contact.name) == name.lower())
+        )
+        assert len(named.scalars().all()) == 3
+
+    @pytest.mark.asyncio
+    async def test_the_list_orders_two_of_one_name_by_the_row(
+        self, db: Session, async_db: AsyncSession, diver: User
+    ) -> None:
+        """The name alone is no total order once two contacts share one, so a page boundary
+        between them would show one twice and the other never."""
+        name = f"Aaa Twin {uuid7().hex[-8:]}"
+        rows = [Contact(user_id=diver.id, name=name) for _ in range(3)]
+        db.add_all(rows)
+        db.commit()
+        ids = sorted(row.id for row in rows)
+
+        pages = [
+            await contacts_module._contact_cache._read_list_uncached(
+                request=MagicMock(),
+                user_id=diver.id,
+                user_uuid=diver.uuid,
+                db=async_db,
+                page=page,
+                items_per_page=1,
+                search=search,
+            )
+            for search in (None, name.lower())
+            for page in (1, 2, 3)
+        ]
+
+        by_id = {row.uuid: row.id for row in rows}
+        seen = [by_id[uuid_pkg.UUID(str(page["data"][0]["uuid"]))] for page in pages]
+        assert seen == ids + ids
+
+    @pytest.mark.asyncio
+    async def test_registry_entries_are_stored_and_read_back(
+        self, db: Session, async_db: AsyncSession, diver: User
+    ) -> None:
+        contact = create_contact(db, diver)
+        entry = {"registry": "openstreetmap", "identifier": "node/33755515"}
+
+        await crud_contacts.update(db=async_db, object={"external_ids": [entry]}, uuid=contact.uuid)
+        row = await crud_contacts.get(
+            db=async_db, uuid=contact.uuid, schema_to_select=ContactReadInternal, return_as_model=True
+        )
+
+        assert isinstance(row, ContactReadInternal)
+        assert [entry.model_dump() for entry in row.external_ids] == [entry]
+        assert await identifiers_on_contacts(async_db, diver.id, "openstreetmap") == {"node/33755515"}
+        assert await identifiers_on_contacts(async_db, diver.id, "wikidata") == set()
 
     def test_a_street_without_a_country_is_refused(self, db: Session, diver: User) -> None:
         """The admin form writes the columns flat, past the request shape's rule."""

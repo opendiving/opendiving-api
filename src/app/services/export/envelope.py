@@ -236,8 +236,8 @@ def _export_contact(contact: Contact) -> ExportContact:
 
     `roles` goes through `_sayable` item by item - an OPTIONAL member's values the format
     has no word for are dropped and the rest kept, the list rule §5.6 states - and an empty
-    set is written as absence. The address is written only with its country, which the
-    column constraint guarantees whenever any of it is stored.
+    set is written as absence, as are no registry entries. The address is written only with
+    its country, which the column constraint guarantees whenever any of it is stored.
     """
     roles = [role for value in contact.roles if (role := _sayable(value, ContactRole)) is not None]
     address = address_from_row(contact)
@@ -250,6 +250,7 @@ def _export_contact(contact: Contact) -> ExportContact:
         links=_links(contact.links),
         address=None if address is None else ExportAddress(**address.model_dump()),
         position=_position(contact.latitude, contact.longitude),
+        external_ids=[ExportExternalId(**entry) for entry in contact.external_ids] or None,
         notes=_text(contact.notes),
         created_at=contact.created_at,
     )

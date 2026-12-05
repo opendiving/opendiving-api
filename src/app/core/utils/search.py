@@ -40,8 +40,8 @@ async def search_multi(
     db: AsyncSession,
     model: Any,
     conditions: tuple[ColumnElement[bool], ...],
-    sort_column: str,
-    sort_order: str,
+    sort_column: str | list[str],
+    sort_order: str | list[str],
     offset: int,
     limit: int,
 ) -> dict[str, Any]:
@@ -53,17 +53,18 @@ async def search_multi(
     conversion either way (and gear can still read the internal `id` it needs to batch
     its service-schedule lookup). The mapper's rather than the table's, because a column
     kept on the table after it leaves the mapper is one the next deploy drops.
+
+    Several sort columns take one order each, as `get_multi`'s do.
     """
     total_count = await db.scalar(select(func.count()).select_from(model).where(*conditions))
 
-    order_by = getattr(model, sort_column)
-    statement = (
-        select(*inspect(model).columns)
-        .where(*conditions)
-        .order_by(order_by.desc() if sort_order == "desc" else order_by.asc())
-        .offset(offset)
-        .limit(limit)
-    )
+    columns = [sort_column] if isinstance(sort_column, str) else sort_column
+    orders = [sort_order] * len(columns) if isinstance(sort_order, str) else sort_order
+    order_by = [
+        getattr(model, column).desc() if order == "desc" else getattr(model, column).asc()
+        for column, order in zip(columns, orders, strict=True)
+    ]
+    statement = select(*inspect(model).columns).where(*conditions).order_by(*order_by).offset(offset).limit(limit)
     rows = (await db.execute(statement)).mappings().all()
 
     return {"data": [dict(row) for row in rows], "total_count": total_count or 0}

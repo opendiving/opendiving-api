@@ -1,4 +1,4 @@
-from sqlalchemy import JSON, CheckConstraint, Float, ForeignKey, Index, String, Text, func
+from sqlalchemy import JSON, CheckConstraint, Float, ForeignKey, Index, String, Text
 from sqlalchemy.orm import Mapped, declared_attr, mapped_column
 
 from ..core.db.database import Base
@@ -51,6 +51,9 @@ class Contact(Base, PublicUUIDMixin, TimestampMixin):
     # numbers, so the write schemas refuse half a pair as a 422 a form can show, not a 500.
     latitude: Mapped[float | None] = mapped_column(Float, default=None)
     longitude: Mapped[float | None] = mapped_column(Float, default=None)
+    # `{"registry", "identifier"}` objects, DiveJSON's External Id without its extensions, as a
+    # dive site holds them: the listing a contact was saved from, under `openstreetmap`.
+    external_ids: Mapped[list[dict[str, str]]] = mapped_column(JSON, default_factory=list, server_default="[]")
     notes: Mapped[str] = mapped_column(Text, default="")
 
     @declared_attr.directive
@@ -66,16 +69,7 @@ class Contact(Base, PublicUUIDMixin, TimestampMixin):
                 "AND address_postcode IS NULL AND address_region IS NULL)",
                 name="ck_contact_address_has_country",
             ),
-            # Case-insensitive uniqueness per user on name - see *"Case-insensitive per-user
-            # uniqueness"* in DECISIONS.md. A second "Blue Ocean" is nearly always the first
-            # typed twice; two branches of one operator differ in name anyway.
-            Index(
-                "ux_contact_user_id_name_lower",
-                "user_id",
-                func.lower(cls.name),
-                unique=True,
-            ),
-            # Serves `GET /contacts`: `WHERE user_id = ... ORDER BY name ASC`, which the
-            # `lower(name)`-keyed index above cannot satisfy.
+            # Serves `GET /contacts`: `WHERE user_id = ... ORDER BY name ASC`. No unique index on
+            # the name: two businesses share one, and a diver may deal with both.
             Index("ix_contact_user_id_name", "user_id", "name"),
         )

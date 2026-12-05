@@ -124,8 +124,8 @@ class OwnedResourceCache[InternalT, PublicT]:
         resource_name: str,
         crud: Any,
         to_public: Callable[[InternalT, uuid_pkg.UUID], PublicT] | None = None,
-        sort_columns: str | None = None,
-        sort_orders: str = "asc",
+        sort_columns: str | list[str] | None = None,
+        sort_orders: str | list[str] = "asc",
         search_columns: tuple[str, ...] = (),
         list_expiration: int = 60,
     ) -> None:
@@ -142,8 +142,9 @@ class OwnedResourceCache[InternalT, PublicT]:
             into the resource's public response shape. Omitted, like `sort_columns`, by a
             resource that keeps an instance for its key shape alone; `read_list` then
             raises.
-        sort_columns / sort_orders: str
-            Passed through to `crud.get_multi` for the list endpoint. `sort_columns` may be
+        sort_columns / sort_orders: str | list[str]
+            Passed through to `crud.get_multi` for the list endpoint, a list naming a
+            tie-break after the first column. `sort_columns` may be
             omitted only by a resource that opts out of `read_list` entirely and keeps an
             instance for `list_cache_key_prefix` alone - `trips.py` and `dive_sites.py`, their
             orders being aggregates over another table rather than columns of their own.
@@ -182,7 +183,7 @@ class OwnedResourceCache[InternalT, PublicT]:
         )(self._read_list_uncached)
 
     @property
-    def _required_sort_column(self) -> str:
+    def _required_sort_column(self) -> str | list[str]:
         """The sort column, for the two paths that cannot proceed without one.
 
         Reached only through `read_list`, which a resource that declared no sort column

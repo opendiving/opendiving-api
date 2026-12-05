@@ -3263,8 +3263,10 @@ class TestContacts:
         assert part.accommodation_contact_id is None
 
     @pytest.mark.asyncio
-    async def test_two_contacts_named_alike_are_one(self, seeded: Any, db: Session, async_db: AsyncSession) -> None:
-        """No uniqueness rule anywhere fails an import: the second points at the first's row."""
+    async def test_two_contacts_of_one_name_in_a_document_are_two(
+        self, seeded: Any, db: Session, async_db: AsyncSession
+    ) -> None:
+        """An account may hold two contacts of one name, and exports them as two."""
         _, document = seeded
         parsed = json.loads(document)
         first, second = str(uuid7()), str(uuid7())
@@ -3274,10 +3276,193 @@ class TestContacts:
 
         plan = await _apply(async_db, destination.id, json.dumps(parsed).encode())
 
-        assert _counts(plan)["contacts"] == (1, 1, 0, 0)
-        contact = (await async_db.execute(select(Contact).where(Contact.user_id == destination.id))).scalar_one()
+        assert _counts(plan)["contacts"] == (2, 0, 0, 0)
         dive = (await async_db.execute(select(Dive).where(Dive.user_id == destination.id))).scalar_one()
-        assert dive.contact_id == contact.id
+        named = await async_db.scalar(select(Contact).where(Contact.id == dive.contact_id))
+        assert named is not None and named.name == "BLUE OCEAN"
+
+    @pytest.mark.asyncio
+    async def test_registry_entries_arrive_and_one_out_of_form_is_dropped(
+        self, seeded: Any, db: Session, async_db: AsyncSession
+    ) -> None:
+        _, document = seeded
+        parsed = json.loads(document)
+        entry = {"registry": "openstreetmap", "identifier": "node/33755515"}
+        parsed["contacts"] = [
+            {
+                "uuid": str(uuid7()),
+                "name": "Lighthouse Dive Centre",
+                "external_ids": [entry, entry, {"registry": "openstreetmap", "identifier": "33755515"}],
+            }
+        ]
+        destination = create_user(db)
+
+        plan = await _apply(async_db, destination.id, json.dumps(parsed).encode())
+
+        assert any("registry entry" in note.message for note in plan.notes if note.collection == "contacts")
+        contact = (await async_db.execute(select(Contact).where(Contact.user_id == destination.id))).scalar_one()
+        assert contact.external_ids == [entry]
+
+    @pytest.mark.asyncio
+    async def test_a_contact_s_registry_entries_survive_the_round_trip(
+        self, db: Session, async_db: AsyncSession
+    ) -> None:
+        source, contact = _seed_contact_logbook(db)
+        contact.external_ids = [{"registry": "openstreetmap", "identifier": "node/33755515"}]
+        db.commit()
+        document = await _export(async_db, source.id)
+        assert divejson.validate_document(json.loads(document)) == []
+        destination = create_user(db)
+
+        await _apply(async_db, destination.id, document)
+
+        imported = (await async_db.execute(select(Contact).where(Contact.user_id == destination.id))).scalar_one()
+        assert imported.external_ids == [{"registry": "openstreetmap", "identifier": "node/33755515"}]
+
+    @pytest.mark.asyncio
+    async def test_two_contacts_of_one_name_round_trip_as_two_and_once(
+        self, db: Session, async_db: AsyncSession
+    ) -> None:
+        """Each named by a dive of its own, into another account, and the same file again there."""
+        source = create_user(db)
+        dahab, hurghada = create_contact(db, source), create_contact(db, source)
+        hurghada.name = dahab.name
+        first, second = create_dive(db, source), create_dive(db, source)
+        first.contact_id, second.contact_id = dahab.id, hurghada.id
+        db.commit()
+        document = await _export(async_db, source.id)
+        destination = create_user(db)
+
+        plan = await _apply(async_db, destination.id, document)
+        again = await _apply(async_db, destination.id, document)
+
+        assert _counts(plan)["contacts"] == (2, 0, 0, 0)
+        assert _counts(again)["contacts"][0] == 0
+        contacts = (await async_db.execute(select(Contact.id).where(Contact.user_id == destination.id))).scalars()
+        dives = (await async_db.execute(select(Dive.contact_id).where(Dive.user_id == destination.id))).scalars()
+        assert set(contacts.all()) == set(dives.all())
+
+    @pytest.mark.asyncio
+    async def test_a_contact_stating_a_name_alone_is_the_diver_s_of_that_name(
+        self, seeded: Any, db: Session, async_db: AsyncSession
+    ) -> None:
+        _, document = seeded
+        destination = create_user(db)
+        mine = _stored_contact(db, destination, "Blue Ocean", city="Dahab", country="Egypt", osm="node/1")
+        mine_id = mine.id
+        parsed = json.loads(document)
+        contact_uuid = str(uuid7())
+        parsed["contacts"] = [{"uuid": contact_uuid, "name": " blue ocean "}]
+        parsed["dives"][0]["contact_uuid"] = contact_uuid
+
+        plan = await _apply(async_db, destination.id, json.dumps(parsed).encode())
+
+        assert _counts(plan)["contacts"] == (0, 1, 0, 0)
+        dive = (await async_db.execute(select(Dive).where(Dive.user_id == destination.id))).scalar_one()
+        assert dive.contact_id == mine_id
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stated", "linked"),
+        [
+            ({"address": {"city": "Hurghada", "country": "Egypt"}}, False),
+            ({"address": {"country": "egypt"}}, True),
+            ({"address": {"city": "DAHAB", "country": "Indonesia"}}, False),
+            ({"address": {"city": "Dahab", "country": " Egypt "}}, True),
+            ({"external_ids": [{"registry": "openstreetmap", "identifier": "node/2"}]}, False),
+            ({"external_ids": [{"registry": "openstreetmap", "identifier": "node/1"}]}, True),
+            ({"external_ids": [{"registry": "wikidata", "identifier": "Q42"}]}, True),
+            ({"address": {"city": "Dahab", "country": "Egypt"}, "phone": "+1 555 0100", "links": []}, True),
+        ],
+        ids=[
+            "a city both state differs",
+            "a city only one states",
+            "a country both state differs",
+            "the same city and country",
+            "an entry of one registry each and none shared",
+            "a shared entry",
+            "entries of different registries",
+            "a phone is not compared",
+        ],
+    )
+    async def test_what_both_state_keeps_two_of_one_name_apart(
+        self, seeded: Any, db: Session, async_db: AsyncSession, stated: dict[str, Any], linked: bool
+    ) -> None:
+        _, document = seeded
+        destination = create_user(db)
+        mine = _stored_contact(db, destination, "Blue Ocean", city="Dahab", country="Egypt", osm="node/1")
+        mine_id = mine.id
+        parsed = json.loads(document)
+        contact_uuid = str(uuid7())
+        parsed["contacts"] = [{"uuid": contact_uuid, "name": "Blue Ocean", **stated}]
+        parsed["dives"][0]["contact_uuid"] = contact_uuid
+
+        plan = await _apply(async_db, destination.id, json.dumps(parsed).encode())
+
+        assert _counts(plan)["contacts"] == ((0, 1, 0, 0) if linked else (1, 0, 0, 0))
+        dive = (await async_db.execute(select(Dive).where(Dive.user_id == destination.id))).scalar_one()
+        assert (dive.contact_id == mine_id) is linked
+
+    @pytest.mark.asyncio
+    async def test_of_two_of_one_name_the_one_agreeing_on_more_then_the_older_is_taken(
+        self, seeded: Any, db: Session, async_db: AsyncSession
+    ) -> None:
+        _, document = seeded
+        destination = create_user(db)
+        bare = _stored_contact(db, destination, "Blue Ocean", created_at=datetime(2026, 1, 1, tzinfo=UTC))
+        placed = _stored_contact(
+            db, destination, "Blue Ocean", city="Dahab", country="Egypt", created_at=datetime(2026, 2, 1, tzinfo=UTC)
+        )
+        bare_id, placed_id = bare.id, placed.id
+        parsed = json.loads(document)
+        located, unlocated = str(uuid7()), str(uuid7())
+        # The unlocated one first, so the located one is matched second and still finds its twin.
+        parsed["contacts"] = [
+            {"uuid": unlocated, "name": "Blue Ocean"},
+            {"uuid": located, "name": "Blue Ocean", "address": {"city": "Dahab", "country": "Egypt"}},
+        ]
+
+        plan = await _apply(async_db, destination.id, json.dumps(parsed).encode())
+
+        assert _counts(plan)["contacts"] == (0, 2, 0, 0)
+        assert plan.records["contacts"][uuid_pkg.UUID(located)].row_id == placed_id
+        assert plan.records["contacts"][uuid_pkg.UUID(unlocated)].row_id == bare_id
+
+    @pytest.mark.asyncio
+    async def test_a_training_center_names_the_older_of_two_of_its_name(
+        self, seeded: Any, db: Session, async_db: AsyncSession
+    ) -> None:
+        _, document = seeded
+        destination = create_user(db)
+        newer = _stored_contact(db, destination, "Blue Ocean", created_at=datetime(2026, 2, 1, tzinfo=UTC))
+        older = _stored_contact(db, destination, "Blue Ocean", created_at=datetime(2026, 1, 1, tzinfo=UTC))
+        assert newer.id != older.id
+        older_id = older.id
+
+        plan = await _apply(async_db, destination.id, _legacy(document, "Blue Ocean"))
+
+        assert _counts(plan)["contacts"] == (0, 0, 0, 0)
+        course = (await async_db.execute(select(Course).where(Course.user_id == destination.id))).scalar_one()
+        assert course.contact_id == older_id
+
+
+def _stored_contact(
+    db: Session,
+    user: Any,
+    name: str,
+    *,
+    city: str | None = None,
+    country: str | None = None,
+    osm: str | None = None,
+    created_at: datetime | None = None,
+) -> Contact:
+    contact = create_contact(db, user)
+    contact.name, contact.address_city, contact.address_country = name, city, country
+    contact.external_ids = [] if osm is None else [{"registry": "openstreetmap", "identifier": osm}]
+    if created_at is not None:
+        contact.created_at = created_at
+    db.commit()
+    return contact
 
 
 def _seed_people_logbook(db: Session) -> Any:

@@ -2,8 +2,10 @@
 
 `data/listings.json` is written by `scripts/build_listings.py` and read here once per process.
 Nothing asks OpenStreetMap at request time: the text typed into a contact's name field never leaves
-the instance. A listing is the same for every caller and is no caller's record; picking one copies
-it into a contact of the diver's own.
+the instance. A listing is no caller's record; picking one copies it into a contact of the diver's
+own, its OpenStreetMap element with it as the contact's `openstreetmap` entry. That entry is the one
+thing about a listing that follows the caller: a listing one of their contacts carries is not
+offered again.
 
 The file is an ODbL Derivative Database and its notice block is what credits each listing, so a file
 whose block names no credit is not served at all.
@@ -13,11 +15,13 @@ import json
 import logging
 import math
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 from typing import Any
+
+from ..schemas.dive_site import OPENSTREETMAP
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +67,7 @@ class Listings:
 def _listing(entry: Mapping[str, Any]) -> Listing:
     kind, number = entry["element"].split("/")
     members = {member: value for member, value in entry.items() if member != "element"}
+    members["external_ids"] = [{"registry": OPENSTREETMAP, "identifier": entry["element"]}]
     return Listing(
         element=entry["element"],
         members=members,
@@ -109,19 +114,29 @@ def _tier(listing: Listing, text: str) -> int | None:
     return None
 
 
-def matching(search: str | None, position: tuple[float, float] | None, listings: Listings) -> list[dict[str, Any]]:
-    """The listings a search finds, best first, each as the wire carries it.
+def offers_listings(search: str | None) -> bool:
+    """Whether a search holds enough to be offered listings at all."""
+    return len(folded(search or "")) >= MIN_SEARCH_LENGTH
+
+
+def matching(
+    search: str | None, position: tuple[float, float] | None, listings: Listings, saved: Set[str] = frozenset()
+) -> list[dict[str, Any]]:
+    """The listings a search finds, best first, each as the wire carries it, less those whose
+    element is in `saved`.
 
     Found in the folded name or the folded city. Ordered: within `NEAR_KM` of the position before
     the rest, where one is sent; then a name equal to the text, starting with it, containing it,
     and a match on the city alone; then nearer first; then the name and the element - a total
     order, so one request always answers the same listings.
     """
-    text = folded(search or "")
-    if len(text) < MIN_SEARCH_LENGTH:
+    if not offers_listings(search):
         return []
+    text = folded(search or "")
     ranked: list[tuple[tuple[Any, ...], Listing]] = []
     for listing in listings.listings:
+        if listing.element in saved:
+            continue
         tier = _tier(listing, text)
         if tier is None:
             continue

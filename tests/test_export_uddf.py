@@ -298,8 +298,8 @@ class TestContacts:
     @pytest.mark.asyncio
     async def test_a_part_whose_contact_shares_a_name_gets_no_copy(self, schema, monkeypatch):
         """A reader folds a copy back by name alone, so a copy of either of two contacts
-        named alike would come back as whichever it met first. Rare from this app, whose
-        names are unique case-insensitively, but surrounding whitespace still tells two apart."""
+        named alike would come back as whichever it met first - case and surrounding
+        whitespace set aside, as the reader sets them aside."""
         one = _contact(1, "Blue Ocean", ["accommodation"])
         other = _contact(2, " blue ocean ", ["accommodation"], address_country="Egypt")
         bundle = build_bundle(

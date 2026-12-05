@@ -122,12 +122,12 @@ informational (a React key); never send it back. `DiveMixtureCreate` has `extra=
 `id` field, so echoing it is a `422 extra_forbidden`. The web app's `normalizeMixtures()` strips it
 before every submit.
 
-## Case-insensitive per-user uniqueness (trips, dive sites, contacts)
+## Case-insensitive per-user uniqueness (trips, dive sites)
 
-`Trip.name`, `DiveSite.name` and `Contact.name` are unique per user, case-insensitively, enforced
-two ways: a functional unique index on `(user_id, lower(name))` — `Index(..., func.lower(name))` in
+`Trip.name` and `DiveSite.name` are unique per user, case-insensitively, enforced two ways: a
+functional unique index on `(user_id, lower(name))` — `Index(..., func.lower(name))` in
 `__table_args__` reproduces that DDL exactly — and an application-level check (`trip_name_exists` /
-`dive_site_name_exists` / `contact_name_exists`) before insert or update, so a duplicate returns
+`dive_site_name_exists`) before insert or update, so a duplicate returns
 `422 DuplicateValueException` instead of a raw integrity error. Gear items, gear sets, presets,
 people and service schedules follow the same pattern. The index and the check must agree, so every
 check is `unique_key_taken` (`crud/unique_keys.py`), which builds its probe from the index's own
@@ -5043,7 +5043,7 @@ combined Advanced Nitrox + Decompression Procedures is.
 `ux_trip_user_id_name_lower` has no counterpart on `course`, and no `course_name_exists` helper
 stands in front of one: a course failed and retaken later is legitimately the same name twice, the
 reasoning that leaves `certification` without a unique index. *"Case-insensitive per-user uniqueness
-(trips, dive sites, contacts)"* is the pattern this declines, not one it forgot.
+(trips, dive sites)"* is the pattern this declines, not one it forgot.
 
 `tests/test_hard_delete.py` runs three behavioural classes over one registry. `Course` takes the
 first two; `TestADeletedNameFreesItsSlot` has nothing to assert for a name that was never exclusive,
@@ -5849,12 +5849,13 @@ Every user-scoped unique index is a "you already have one of these" rule, so a c
 the caller's existing row and remaps every reference, within one document too:
 `ux_dive_site_user_id_name_location_lower`, `ux_trip_user_id_name_lower`,
 `ux_gear_item_user_id_brand_name_lower`, `ux_gear_set_user_id_name_lower`,
-`ux_gear_service_schedule_item_kind_label`, `ux_contact_user_id_name_lower`. Derive the set with
+`ux_gear_service_schedule_item_kind_label`. Derive the set with
 `git grep -n "unique=True\|UniqueConstraint\|ux_" -- src/app/models/ src/app/core/db/models.py`;
 join tables declare `UniqueConstraint(...)`, not `Index(..., unique=True)`.
 
-`course`, `certification` and `gear_service_record` have no unique rule — a course failed and
-retaken is the same name twice — and an import matches them by description instead (next section).
+`course`, `certification`, `gear_service_record` and `contact` have no unique rule — a course failed
+and retaken is the same name twice — and an import matches them by description instead (next
+section).
 
 `gear_service_schedule` is keyed on `gear_item_id`, so its dedupe key is the gear row id where the
 caller owns the item and the document's canonical gear uuid where the import creates it;
@@ -5871,12 +5872,16 @@ the missing file.
 A record `_resolve` would create, a remapped one included, links to the caller's stored record it
 describes: a certification by agency, its own name under `other`, and name; a course by name, agency
 and status; a service record by item, kind and date - dates, card number and label not stated
-differently by both. Most agreement wins, then the oldest; a stored record takes one record of a
-document. A dive nothing else places is the stored dive whose time it shares - half the shorter dive
-time on one clock, or a date with equal dive time and depth - where one holds no recording.
+differently by both; a contact by name, its country, its city and its registry entries not stated
+differently by both, entries differing where each holds one of a registry and they share none. Most
+agreement wins, then the oldest; a stored record takes one record of a document. A dive nothing else
+places is the stored dive whose time it shares - half the shorter dive time on one clock, or a date
+with equal dive time and depth - where one holds no recording.
 
-The rules are the import's alone: a renewed card, a course failed then passed and two services in a
-day are real pairs, so no unique index. Rejected: identifiers unique per account.
+The rules are the import's alone: a renewed card, a course failed then passed, two services in a day
+and two businesses of one name are real pairs, so no unique index. A contact's phone, email and
+links are not compared: they change, and one that changed would come back as a second contact.
+Rejected: identifiers unique per account.
 
 ## Where the format is optional and this app is not, the record goes rather than a value being invented
 

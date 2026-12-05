@@ -8,6 +8,7 @@ from fastcrud import PaginatedListResponse
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from ..core.schemas import (
+    MAX_LIST_ITEMS,
     NOTES_MAX_LENGTH,
     PublicUUIDSchema,
     RejectsExplicitNulls,
@@ -15,6 +16,7 @@ from ..core.schemas import (
     StoredVocabulary,
     Trimmed,
 )
+from .dive_site import ExternalId, ExternalIdRead, canonical_external_ids
 from .link import LinkRead, LinksRead, LinksUpdate, LinksWrite
 from .location import Latitude, Longitude, WholeCoordinatePair
 
@@ -171,8 +173,8 @@ class ContactAddressColumns(BaseModel):
 # -------------- contact --------------
 class ContactBase(BaseModel):
     """What every shape of a contact carries apart from the members whose write and read
-    types differ - `roles`, `email` and `links` - and the address, which the wire nests
-    and the table does not.
+    types differ - `roles`, `email`, `links` and `external_ids` - and the address, which the
+    wire nests and the table does not.
 
     The position is flat on the wire as in the table, as a dive site's pin is. Only the write
     shapes add `WholeCoordinatePair`, for the reason it gives for staying off a read."""
@@ -183,7 +185,7 @@ class ContactBase(BaseModel):
         Field(
             max_length=CONTACT_NAME_MAX,
             examples=["Blue Ocean Dive Center"],
-            description="Name of the contact, unique among the diver's contacts ignoring case",
+            description="Name of the contact",
         ),
     ]
     phone: ContactPhone
@@ -194,10 +196,15 @@ class ContactBase(BaseModel):
     ]
 
 
+_EXTERNAL_IDS_DESCRIPTION = (
+    "The contact's entries in registries outside the logbook, such as the listing it was made from"
+)
+
+
 class _ContactWriteFields(BaseModel):
     """The members a write validates and a read does not: the role vocabulary, the email
-    address and the links. A read carries them as the strings they are - see
-    *"A stored vocabulary is read back as a string"* in DECISIONS.md."""
+    address, the links and the registry entries. A read carries them as the strings they
+    are - see *"A stored vocabulary is read back as a string"* in DECISIONS.md."""
 
     roles: Annotated[
         list[ContactRole],
@@ -210,17 +217,27 @@ class _ContactWriteFields(BaseModel):
     ]
     email: ContactEmail
     links: LinksWrite
+    external_ids: Annotated[
+        list[ExternalId],
+        Field(default_factory=list, max_length=MAX_LIST_ITEMS, description=_EXTERNAL_IDS_DESCRIPTION),
+    ]
 
     @field_validator("roles")
     @classmethod
     def _canonicalize(cls, value: list[ContactRole]) -> list[ContactRole]:
         return canonical_roles(value)
 
+    @field_validator("external_ids")
+    @classmethod
+    def _one_per_entry(cls, value: list[ExternalId]) -> list[ExternalId]:
+        return canonical_external_ids(value)
+
 
 class _ContactReadFields(BaseModel):
     roles: Annotated[list[StoredVocabulary], Field(default_factory=list)]
     email: str | None = None
     links: LinksRead
+    external_ids: Annotated[list[ExternalIdRead], Field(default_factory=list)]
 
 
 class ContactRead(ContactBase, _ContactReadFields, PublicUUIDSchema):
@@ -263,19 +280,20 @@ class _ContactUpdateFields(WholeCoordinatePair, RejectsExplicitNulls):
     """What both update shapes carry, which is everything but the address.
 
     `phone` and `email` are nullable and stay off `NON_NULLABLE_FIELDS`, so an explicit null
-    clears them. `roles` and `links` are not nullable: a contact with no role or no link is
-    the empty list. `latitude` and `longitude` are nullable too, but answer to `WholeCoordinatePair`:
-    they are named together or not at all, and both `null` clears the position.
+    clears them. `roles`, `links` and `external_ids` are not nullable: a contact with no role,
+    no link or no registry entry is the empty list. `latitude` and `longitude` are nullable
+    too, but answer to `WholeCoordinatePair`: they are named together or not at all, and both
+    `null` clears the position.
     """
 
-    NON_NULLABLE_FIELDS: ClassVar[tuple[str, ...]] = ("name", "roles", "links", "notes")
+    NON_NULLABLE_FIELDS: ClassVar[tuple[str, ...]] = ("name", "roles", "links", "external_ids", "notes")
 
     name: Annotated[
         Annotated[str, Trimmed] | None,
         Field(
             default=None,
             max_length=CONTACT_NAME_MAX,
-            description="Name of the contact, unique among the diver's contacts ignoring case; cannot be null",
+            description="Name of the contact; cannot be null",
         ),
     ]
     roles: Annotated[
@@ -285,6 +303,10 @@ class _ContactUpdateFields(WholeCoordinatePair, RejectsExplicitNulls):
     phone: ContactPhone
     email: ContactEmail
     links: LinksUpdate
+    external_ids: Annotated[
+        list[ExternalId] | None,
+        Field(default=None, max_length=MAX_LIST_ITEMS, description="Replaces the contact's registry entries whole"),
+    ]
     notes: Annotated[
         str | None,
         Field(
@@ -298,6 +320,11 @@ class _ContactUpdateFields(WholeCoordinatePair, RejectsExplicitNulls):
     @classmethod
     def _canonicalize(cls, value: list[ContactRole] | None) -> list[ContactRole] | None:
         return None if value is None else canonical_roles(value)
+
+    @field_validator("external_ids")
+    @classmethod
+    def _one_per_entry(cls, value: list[ExternalId] | None) -> list[ExternalId] | None:
+        return None if value is None else canonical_external_ids(value)
 
 
 class ContactUpdate(_ContactUpdateFields, ContactAddressColumns):
@@ -357,6 +384,10 @@ class ContactListing(BaseModel):
     ]
     latitude: Annotated[float, Field(description="Latitude of the business in decimal degrees")]
     longitude: Annotated[float, Field(description="Longitude of the business in decimal degrees")]
+    external_ids: Annotated[
+        list[ExternalIdRead],
+        Field(default_factory=list, description="The business's entry in OpenStreetMap, under `openstreetmap`"),
+    ]
     attribution: Annotated[
         str, Field(description="The credit to show with the listing, as `[text](url)`, OpenStreetMap's")
     ]

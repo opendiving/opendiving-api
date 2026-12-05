@@ -8,14 +8,17 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.api.v1 import contacts as contacts_module
 from src.app.core.exceptions.http_exceptions import UnprocessableEntityException
 from src.app.core.utils import cache as cache_module
-from src.app.schemas.contact import ContactCreate, ContactLookupPage
+from src.app.models.user import User
+from src.app.schemas.contact import ContactCreate, ContactListing, ContactLookupPage
 from src.app.services import listings as listings_module
 from src.app.services.geocoding_service import _DEFAULT_ATTRIBUTION
 from src.app.services.listings import Listings, _listing, load_listings, matching
+from tests.conftest import db_available
 from tests.helpers.fake_redis import FakeRedis
 
 _EXCLUDED = Path(__file__).resolve().parent.parent / "scripts" / "listings_excluded.txt"
@@ -70,9 +73,12 @@ class TestTheFile:
         assert document["attribution"] == _DEFAULT_ATTRIBUTION
 
     def test_every_listing_makes_a_contact(self, document: dict[str, Any]) -> None:
+        """The create a pick sends: every member the wire carries but the credit, its registry entry
+        among them."""
         refused = []
         for entry in document["listings"]:
-            body = {member: value for member, value in entry.items() if member != "element"}
+            body = dict(_listing(entry).members)
+            assert body["external_ids"] == [{"registry": "openstreetmap", "identifier": entry["element"]}]
             try:
                 ContactCreate.model_validate(body)
             except ValueError as exc:
@@ -91,9 +97,13 @@ class TestTheFile:
         excluded = {line.strip() for line in _EXCLUDED.read_text(encoding="utf-8").splitlines() if line.strip()}
         assert excluded.isdisjoint(entry["element"] for entry in document["listings"])
 
-    def test_a_listing_on_the_wire_carries_no_element(self) -> None:
-        found = matching(load_listings().listings[0].members["name"], None, load_listings())
+    def test_a_listing_on_the_wire_carries_its_element_as_a_registry_entry(self) -> None:
+        first = load_listings().listings[0]
+        found = matching(first.members["name"], None, load_listings())
         assert found and "element" not in found[0]
+        assert {"registry": "openstreetmap", "identifier": first.element} in [
+            entry for listing in found for entry in listing["external_ids"]
+        ]
         assert found[0]["attribution"] == _DEFAULT_ATTRIBUTION
 
 
@@ -180,10 +190,24 @@ class TestMatching:
         listings = _fixture(*(_entry(f"node/{number}", f"Blue Ocean {number}") for number in range(1, 15)))
         assert len(matching("blue", None, listings)) == 10
 
+    def test_a_saved_listing_is_left_out_before_the_ten_are_counted(self) -> None:
+        listings = _fixture(*(_entry(f"node/{number}", f"Blue Ocean {number}") for number in range(1, 15)))
+        found = matching("blue", None, listings, saved={"node/1", "node/10"})
+        assert len(found) == 10
+        assert "Blue Ocean 1" not in _names(found) and "Blue Ocean 10" not in _names(found)
+
 
 @pytest.fixture
 def one_listing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(contacts_module, "load_listings", lambda: _fixture(_entry("node/1", "Blue Ocean")))
+
+
+@pytest.fixture
+def saved(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    """The caller's contacts' `openstreetmap` entries, none unless a test says so."""
+    entries = AsyncMock(return_value=set())
+    monkeypatch.setattr(contacts_module, "identifiers_on_contacts", entries)
+    return entries
 
 
 def _page(rows: int, total: int) -> AsyncMock:
@@ -211,7 +235,7 @@ async def _fetch(**query: Any) -> dict[str, Any]:
     return ContactLookupPage.model_validate(page).model_dump()
 
 
-@pytest.mark.usefixtures("one_listing")
+@pytest.mark.usefixtures("one_listing", "saved")
 class TestThePage:
     @pytest.mark.asyncio
     async def test_the_listings_follow_the_last_page(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -248,6 +272,46 @@ class TestThePage:
         assert (page["data"], page["total_count"], page["has_more"]) == ([], 0, False)
         assert _names(page["listings"]) == ["Blue Ocean"]
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("listings_only", [False, True])
+    async def test_a_listing_a_contact_carries_is_not_offered(
+        self, monkeypatch: pytest.MonkeyPatch, saved: AsyncMock, listings_only: bool
+    ) -> None:
+        monkeypatch.setattr(contacts_module, "get_lookup_page", _page(0, 0))
+        saved.return_value = {"node/1"}
+
+        page = await _fetch(listings_only=listings_only)
+
+        assert page["listings"] == []
+        saved.assert_awaited_once()
+        assert saved.await_args is not None and saved.await_args.args[1:] == (1, "openstreetmap")
+
+    @pytest.mark.asyncio
+    async def test_a_listing_named_as_a_contact_is_offered_and_names_none(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only a registry entry ties a listing to the caller's contacts: one of the same name is
+        offered beside the contact, carrying nothing of it."""
+        monkeypatch.setattr(contacts_module, "get_lookup_page", _page(1, 1))
+
+        page = await _fetch(search="blue ocean")
+
+        assert [row["name"] for row in page["data"]] == ["Blue"]
+        (listing,) = page["listings"]
+        assert listing["name"] == "Blue Ocean"
+        assert set(listing) == set(ContactListing.model_fields)
+        assert listing["external_ids"] == [{"registry": "openstreetmap", "identifier": "node/1"}]
+
+    @pytest.mark.asyncio
+    async def test_a_search_too_short_for_listings_reads_no_contact_entries(
+        self, monkeypatch: pytest.MonkeyPatch, saved: AsyncMock
+    ) -> None:
+        monkeypatch.setattr(contacts_module, "get_lookup_page", _page(0, 0))
+
+        await _fetch(search="b")
+
+        saved.assert_not_awaited()
+
 
 class TestTheRoute:
     async def _call(self, **params: Any) -> dict[str, Any]:
@@ -279,6 +343,7 @@ class TestTheRoute:
         assert sent == [(28.0, 34.0), (None, None)]
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("saved")
     async def test_listings_only_and_the_position_are_part_of_the_cached_key(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -293,3 +358,35 @@ class TestTheRoute:
         assert len(everything["data"]) == 1
         assert alone["data"] == []
         assert len(placed["data"]) == 1 and placed["listings"]
+
+
+@pytest.mark.skipif(not db_available(), reason="No database connection available")
+class TestASavedListing:
+    @pytest.mark.asyncio
+    async def test_saving_it_takes_it_off_the_next_answer_and_deleting_it_puts_it_back(
+        self, monkeypatch: pytest.MonkeyPatch, async_db: AsyncSession, diver: User
+    ) -> None:
+        """Through the cached route: a contact write drops the answer that offered the listing."""
+        monkeypatch.setattr(cache_module, "client", FakeRedis())
+        monkeypatch.setattr(contacts_module, "load_listings", lambda: _fixture(_entry("node/1", "Blue Ocean")))
+        current_user = {"id": diver.id, "uuid": diver.uuid, "username": diver.username, "is_superuser": False}
+
+        async def offered() -> list[str]:
+            page = await contacts_module.lookup_contacts(
+                request=MagicMock(), current_user=current_user, db=async_db, search="blue ocean", listings_only=True
+            )
+            return _names(page["listings"])
+
+        assert await offered() == ["Blue Ocean"]
+        (listing,) = matching("blue ocean", None, contacts_module.load_listings())
+        body = {member: value for member, value in listing.items() if member != "attribution"}
+        contact = await contacts_module.write_contact(
+            request=MagicMock(), contact=ContactCreate.model_validate(body), current_user=current_user, db=async_db
+        )
+        assert [entry.model_dump() for entry in contact.external_ids] == listing["external_ids"]
+
+        assert await offered() == []
+        await contacts_module.erase_contact(
+            request=MagicMock(), uuid=contact.uuid, current_user=current_user, db=async_db
+        )
+        assert await offered() == ["Blue Ocean"]

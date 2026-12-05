@@ -13,7 +13,6 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.app.api.v1 import contacts as contacts_module
 from src.app.api.v1 import dive_form_presets as dive_form_presets_module
 from src.app.api.v1 import dive_sites as dive_sites_module
 from src.app.api.v1 import gear_items as gear_items_module
@@ -25,7 +24,6 @@ from src.app.api.v1 import trips as trips_module
 from src.app.core.exceptions.http_exceptions import DuplicateValueException
 from src.app.models.tag import Tag
 from src.app.models.user import User
-from src.app.schemas.contact import ContactCreate, ContactUpdateRequest
 from src.app.schemas.dive_form_preset import DiveFormPresetCreate, DiveFormPresetUpdate
 from src.app.schemas.dive_site import DiveSiteCreate, DiveSiteUpdateRequest
 from src.app.schemas.gear_item import GearItemCreate, GearItemUpdate
@@ -39,7 +37,6 @@ from tests.conftest import db_available
 pytestmark = pytest.mark.skipif(not db_available(), reason="No database connection available")
 
 MODULES = (
-    contacts_module,
     dive_form_presets_module,
     dive_sites_module,
     gear_items_module,
@@ -128,11 +125,6 @@ async def _relabel_schedule(async_db: AsyncSession, diver: User, row: Any, label
 
 
 RESOURCES = [
-    Resource(
-        contacts_module,
-        "contact_name_exists",
-        *_routes(contacts_module, "write_contact", "contact", "patch_contact", ContactCreate, ContactUpdateRequest),
-    ),
     Resource(
         people_module,
         "person_name_exists",

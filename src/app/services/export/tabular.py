@@ -704,6 +704,7 @@ CONTACTS_HEADER = (
     "country",
     "latitude",
     "longitude",
+    "external_ids",
     "notes",
     "contact_uuid",
 )
@@ -711,7 +712,8 @@ CONTACTS_HEADER = (
 
 def write_contacts_csv(bundle: ExportBundle) -> Iterator[str]:
     """One row per contact, roles joined with the `;` these files mean *list* by and the
-    address spread across its own columns, so a spreadsheet can filter by country."""
+    address spread across its own columns, so a spreadsheet can filter by country. A registry
+    entry is `registry:identifier`, as `dive-sites.csv` writes one."""
 
     def rows() -> Iterator[tuple[Any, ...]]:
         for contact in bundle.contacts:
@@ -730,6 +732,7 @@ def write_contacts_csv(bundle: ExportBundle) -> Iterator[str]:
                 contact.address_country,
                 contact.latitude,
                 contact.longitude,
+                "; ".join(f"{entry['registry']}:{entry['identifier']}" for entry in contact.external_ids),
                 contact.notes,
                 str(contact.uuid),
             )

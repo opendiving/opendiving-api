@@ -564,8 +564,8 @@ class ExportCourse(PublicUUIDSchema):
 
 
 class ExportExternalId(BaseModel):
-    """A record's entry in a registry outside the logbook - a site's or a species' (spec
-    §6.10a)."""
+    """A record's entry in a registry outside the logbook - a site's, a species' or a
+    contact's (spec §6.10a)."""
 
     registry: str
     identifier: str
@@ -718,8 +718,8 @@ class ExportContact(PublicUUIDSchema):
     (spec §6.18). The dives, courses, certifications, service records and trip parts that
     name one carry its uuid; nothing here points back.
 
-    `roles` is written even when empty only as absence: an empty set says nothing a
-    missing member does not.
+    `roles` and `external_ids` are written even when empty only as absence: an empty list
+    says nothing a missing member does not.
     """
 
     name: str
@@ -729,6 +729,7 @@ class ExportContact(PublicUUIDSchema):
     links: ExportLinks
     address: ExportAddress | None = None
     position: ExportPosition | None = None
+    external_ids: list[ExportExternalId] | None = None
     notes: str | None = None
     created_at: datetime
 

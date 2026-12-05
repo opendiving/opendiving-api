@@ -494,8 +494,8 @@ class ImportCourse(_ReadModel):
 
 
 class ImportExternalId(_ReadModel):
-    """A record's registry entry - a site's or a species' (spec §6.10a) - as written, its
-    `extensions` ignored, this app storing them nowhere."""
+    """A record's registry entry - a site's, a species' or a contact's (spec §6.10a) - as
+    written, its `extensions` ignored, this app storing them nowhere."""
 
     registry: str
     identifier: Annotated[str, Field(max_length=_IDENTIFIER_MAX)]
@@ -665,6 +665,8 @@ class ImportContact(_ReadModel):
     links: _Links
     address: ImportAddress | None = None
     position: ImportPosition | None = None
+    # Shape only: the planner holds each to the registry's form and drops what is not, as a site's.
+    external_ids: Annotated[list[ImportExternalId], Field(default_factory=list), _Collection]
     notes: str | None = None
     created_at: datetime | None = None
 

@@ -1,12 +1,11 @@
 import uuid as uuid_pkg
 
 from fastcrud import FastCRUD
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models.contact import Contact
 from ..schemas.contact import ContactCreateInternal, ContactReadInternal, ContactUpdate, ContactUpdateInternal
-from .unique_keys import unique_key_taken
 
 CRUDContact = FastCRUD[
     Contact, ContactCreateInternal, ContactUpdate, ContactUpdateInternal, ContactUpdate, ContactReadInternal
@@ -19,14 +18,13 @@ crud_contacts = CRUDContact(Contact)
 CONTACT_SEARCH_COLUMNS = ("name", "address_city")
 
 
-CONTACT_NAME_KEY = "ux_contact_user_id_name_lower"
-
-
-async def contact_name_exists(db: AsyncSession, user_id: int, name: str, exclude_id: int | None = None) -> bool:
-    """Asked on `ux_contact_user_id_name_lower`'s own expressions."""
-    return await unique_key_taken(
-        db, Contact, CONTACT_NAME_KEY, {"user_id": user_id, "name": name}, exclude_id=exclude_id
+async def identifiers_on_contacts(db: AsyncSession, user_id: int, registry: str) -> set[str]:
+    """The identifiers under one registry that any of the user's contacts carries - what tells
+    the contacts lookup that a listing is already one of the diver's contacts."""
+    rows = await db.execute(
+        select(Contact.external_ids).where(Contact.user_id == user_id, func.json_array_length(Contact.external_ids) > 0)
     )
+    return {entry["identifier"] for (entries,) in rows for entry in entries if entry.get("registry") == registry}
 
 
 async def resolve_contact_id_for_user(db: AsyncSession, contact_uuid: uuid_pkg.UUID, user_id: int) -> int | None:

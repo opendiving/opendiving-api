@@ -773,16 +773,17 @@ def read_cylinder(source: ImportCylinder, index: int, *, converted: bool, drop: 
     }
 
 
-def _site_external_ids(site: ImportDiveSite) -> tuple[list[ExternalId], list[str]]:
-    """A site's registry entries as a write stores them, and why each refused one was.
+def _external_ids(record: ImportDiveSite | ImportContact) -> tuple[list[ExternalId], list[str]]:
+    """A site's or a contact's registry entries as a write stores them, and why each refused
+    one was.
 
     Held to the write schema's own rules - the producer-key pattern, the identifier's form
     under a registry the format names - with a repeated pair kept once. A refused entry is
-    dropped and named, never the site: it is one link out of the logbook, not the record.
+    dropped and named, never the record: it is one link out of the logbook, not the record.
     """
     kept: list[ExternalId] = []
     refused: list[str] = []
-    for entry in site.external_ids:
+    for entry in record.external_ids:
         try:
             kept.append(ExternalId(registry=entry.registry, identifier=entry.identifier))
         except ValidationError:
@@ -847,6 +848,32 @@ def _folded(value: Any) -> Any:
     if isinstance(value, str):
         return value.strip().lower() or None
     return value
+
+
+def _entries(external_ids: Iterable[Mapping[str, str] | ExternalId]) -> frozenset[tuple[str, str]] | None:
+    """Registry entries as matching by description compares them: a set of pairs, none absent."""
+    pairs = frozenset(
+        entry.pair if isinstance(entry, ExternalId) else (entry["registry"], entry["identifier"])
+        for entry in external_ids
+    )
+    return pairs or None
+
+
+def _contradicts(ours: Any, theirs: Any) -> bool:
+    """Whether two stated values say two records are not one. Registry entries do where both
+    sides hold an entry of one registry and they share no entry: one entry each, under one
+    registry, names one object each."""
+    if isinstance(ours, frozenset) and isinstance(theirs, frozenset):
+        return not ours & theirs and bool({registry for registry, _ in ours} & {registry for registry, _ in theirs})
+    return bool(ours != theirs)
+
+
+def _agrees(ours: Any, theirs: Any) -> bool:
+    """Whether two stated values that do not contradict say the same: registry entries where
+    they share one."""
+    if isinstance(ours, frozenset) and isinstance(theirs, frozenset):
+        return bool(ours & theirs)
+    return True
 
 
 class _Planner:
@@ -937,9 +964,10 @@ class _Planner:
         self._unnumbered_dives: list[uuid_pkg.UUID] = []
         # `None` until asked. See `_has_recordings`.
         self._account_has_recordings: bool | None = None
-        # The caller's contacts by name, and the names this document's contacts - and the
-        # training centers of an export made before contacts existed - have claimed so far.
-        # Filled by `_plan_contacts`, which runs before anything that references a contact.
+        # What a training-center string of an export made before contacts existed names, by its
+        # name: the caller's contact, else one of this document's contacts, else the contact an
+        # earlier string of the name made. Filled by `_plan_contacts`, which runs before anything
+        # that references a contact.
         self._contact_index: dict[tuple[str, ...], int] = {}
         self._contact_aliases: dict[tuple[str, ...], uuid_pkg.UUID] = {}
         # The same for people by name, plus the accounts the caller's people are connected to
@@ -1229,10 +1257,11 @@ class _Planner:
         same export imported twice into another account than the one it came from - would
         otherwise add it again under a fresh identifier every time. So a record is the stored one
         where every member of `equal` is equal and no member of `agreeing` is stated differently
-        by both, a member one side leaves out contradicting nothing; of several, the one agreeing
-        on more of the members both state, then the one created first. Each stored record takes
-        one record of a document, and two records of one document are never matched to each
-        other: two alike there are two the document meant.
+        by both, a member one side leaves out contradicting nothing - registry entries, a set,
+        contradicting where both hold one of a registry and share none (`_contradicts`); of
+        several, the one agreeing on more of the members both state, then the one created first.
+        Each stored record takes one record of a document, and two records of one document are
+        never matched to each other: two alike there are two the document meant.
 
         A link writes nothing, as a name match on a site or a trip writes nothing.
         """
@@ -1248,9 +1277,9 @@ class _Planner:
                 for member, value in stated.items()
                 if value is not None and (theirs := _folded(row.members[member])) is not None
             ]
-            if any(value != theirs for value, theirs in both):
+            if any(_contradicts(value, theirs) for value, theirs in both):
                 continue
-            rank = (-len(both), row.created_at, row.id)
+            rank = (-sum(_agrees(value, theirs) for value, theirs in both), row.created_at, row.id)
             if best is None or rank < best[0]:
                 best = (rank, row)
         if best is None:
@@ -1665,32 +1694,68 @@ class _Planner:
 
     async def _plan_contacts(self) -> None:
         existing = await self._rows_by_uuid(Contact, [contact.uuid for contact in self._document.contacts])
-        self._contact_index = await self._existing_by_key(Contact, (Contact.name,), lambda row: _key(row[0]))
+        stored = await self._stored_descriptions(
+            Contact,
+            {
+                "name": Contact.name,
+                "address_country": Contact.address_country,
+                "address_city": Contact.address_city,
+                "external_ids": Contact.external_ids,
+            },
+        )
+        for row in stored:
+            row.members["external_ids"] = _entries(row.members["external_ids"])
+        self._described_rows["contacts"] = self._own_rows(existing)
+        # What a training-center string names first: the caller's contact of that name, the one
+        # created first of several.
+        self._contact_index = {}
+        for row in sorted(stored, key=lambda row: (row.created_at, row.id)):
+            self._contact_index.setdefault(_key(_trimmed(row.members["name"])), row.id)
         for contact in self._document.contacts:
             self._claim_document_uuid("contacts", contact)
-            self._records["contacts"][contact.uuid] = self._plan_contact(contact, existing)
+            record = self._plan_contact(contact, existing, stored)
+            self._records["contacts"][contact.uuid] = record
+            if record.action is not Action.SKIP:
+                self._contact_aliases.setdefault(_key(_trimmed(contact.name)), record.source_uuid)
 
-    def _plan_contact(self, contact: ImportContact, existing: dict[uuid_pkg.UUID, _ExistingRow]) -> PlannedRecord:
+    def _plan_contact(
+        self, contact: ImportContact, existing: dict[uuid_pkg.UUID, _ExistingRow], stored: Sequence[_Described]
+    ) -> PlannedRecord:
+        """A contact, linked by uuid or to the stored contact it describes, else created.
+
+        No unique rule: two businesses share a name, and a diver may deal with both. A stored
+        contact is this one where the names are equal and neither a registry, a country nor a
+        city both of them state says otherwise (`_described`); a contact stating a name alone,
+        as another app's logbook brings it, is the diver's contact of that name. Two contacts of
+        one name in a document are two, as an account holding two exports them.
+        """
         collection = "contacts"
         if (linked := self._linked(collection, contact.uuid, existing)) is not None:
             return linked
         name = _trimmed(contact.name)
         if not name:
             return self._skip(collection, contact.uuid, "A contact needs a name, and this one has none.")
-        record = self._resolve(collection, contact.uuid, existing)
-        if record.action is Action.CREATE:
-            contact_key = _key(name)
-            record = self._claim_unique(
-                collection,
-                record,
-                self._contact_index,
-                self._contact_aliases,
-                contact_key,
-                "contact",
-                index_key=contact_key,
-            )
-        if record.action is not Action.CREATE:
-            return record
+        with self._holding_notes() as held:
+            record = self._resolve(collection, contact.uuid, existing)
+            address = self._address(contact)
+            external_ids, refused = _external_ids(contact)
+            for reason in refused:
+                self._dropped(collection, contact.uuid, reason)
+        described = self._described(
+            collection,
+            record,
+            stored,
+            equal={"name": name},
+            agreeing={
+                "address_country": address[f"{CONTACT_ADDRESS_PREFIX}country"],
+                "address_city": address[f"{CONTACT_ADDRESS_PREFIX}city"],
+                "external_ids": _entries(external_ids),
+            },
+            label="contact",
+        )
+        if described is not None:
+            return described
+        self._release(held)
 
         latitude, longitude = self._position(collection, contact.uuid, contact.position, "contact's")
         record.values = {
@@ -1702,9 +1767,10 @@ class _Planner:
             "phone": contact.phone,
             "email": self._contact_email(contact),
             "links": self._links(collection, contact.uuid, contact.links),
-            **self._address(contact),
+            **address,
             "latitude": latitude,
             "longitude": longitude,
+            "external_ids": [entry.model_dump() for entry in external_ids],
             "notes": self._notes_text(collection, contact.uuid, contact.notes),
             "created_at": self._created_at(contact.created_at),
         }
@@ -1766,11 +1832,11 @@ class _Planner:
         """A course's or certification's contact, from its reference or - in an export made
         before contacts were records - from its training-center string.
 
-        The reference wins where both are present. A legacy string names a contact by its
-        trimmed name, claimed against the caller's contacts and this document's own as any
-        contact is: one the caller already has is linked by row id (`contact_id`), and any
-        other is planned as a new contact with the `school` role, which the next record naming
-        the same string then shares. Planned here, never created: a review predicts. So the
+        The reference wins where both are present. A legacy string states a name and nothing
+        else, so it names the caller's contact of that name, the one created first of several,
+        linked by row id (`contact_id`); else the first contact of that name this document
+        carries; else it is planned as a new contact with the `school` role, which the next
+        record naming the same string then shares. Planned here, never created: a review predicts. So the
         contacts collection's counts include the contacts an old export's training centers
         make, beyond the records its `contacts[]` carries.
         """
@@ -2199,7 +2265,7 @@ class _Planner:
         held = await sites_by_external_id(self._db, user_id=self._user_id)
         # By position rather than by uuid: the claim below remaps a repeated uuid, after
         # which the site would no longer find its own entries.
-        entries = [_site_external_ids(site)[0] for site in self._document.sites]
+        entries = [_external_ids(site)[0] for site in self._document.sites]
         replaced = await aliased_records(self._db, {site.uuid for site in self._document.sites}, user_id=self._user_id)
         commons = await self._commons_named(
             {site.uuid for site in self._document.sites}
@@ -2335,7 +2401,7 @@ class _Planner:
             # No "the bad value" in a pair: both go, as half a position does.
             self._dropped("sites", site.uuid, "The depth range was shallower at its deep end, and was dropped")
             depth_from = depth_to = None
-        external_ids, refused = _site_external_ids(site)
+        external_ids, refused = _external_ids(site)
         for reason in refused:
             self._dropped("sites", site.uuid, reason)
         record.values = {

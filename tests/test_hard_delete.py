@@ -45,7 +45,7 @@ from src.app.api.v1.gear_service import _owned_gear_item
 from src.app.core.db.database import Base
 from src.app.core.exceptions.http_exceptions import NotFoundException
 from src.app.crud.crud_certifications import crud_certifications
-from src.app.crud.crud_contacts import contact_name_exists, crud_contacts
+from src.app.crud.crud_contacts import crud_contacts
 from src.app.crud.crud_courses import crud_courses
 from src.app.crud.crud_dive_drafts import crud_dive_drafts
 from src.app.crud.crud_dive_form_presets import crud_dive_form_presets, dive_form_preset_name_exists
@@ -193,7 +193,7 @@ HARD_DELETED_RESOURCES: dict[type[Base], Resource] = {
         crud=crud_contacts,
         create=create_contact,
         resolve=_resolves_through_fetch_owned(crud_contacts, ContactReadInternal),
-        name_exists=lambda session, diver, row: contact_name_exists(session, user_id=diver.id, name=row.name),
+        # No `name_exists`: two businesses share a name, so two contacts may.
     ),
     Person: Resource(
         crud=crud_people,

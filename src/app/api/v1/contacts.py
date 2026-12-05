@@ -8,17 +8,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...api.dependencies import fetch_owned_or_raise, get_current_user
 from ...core.db.database import async_get_db
-from ...core.exceptions.http_exceptions import (
-    DuplicateValueException,
-    NotFoundException,
-    UnprocessableEntityException,
-)
+from ...core.exceptions.http_exceptions import NotFoundException, UnprocessableEntityException
 from ...core.utils.cache import cache
 from ...core.utils.owned_resource_cache import OwnedResourceCache
 from ...core.utils.pagination import ItemsPerPageQuery, PageQuery, clamp_pagination
-from ...crud.crud_contacts import CONTACT_NAME_KEY, CONTACT_SEARCH_COLUMNS, contact_name_exists, crud_contacts
+from ...crud.crud_contacts import CONTACT_SEARCH_COLUMNS, crud_contacts, identifiers_on_contacts
 from ...crud.crud_lookups import get_lookup_page
-from ...crud.unique_keys import write_or_duplicate
 from ...models.contact import Contact
 from ...models.dive import Dive
 from ...schemas.contact import (
@@ -34,6 +29,7 @@ from ...schemas.contact import (
     address_columns,
     address_from_row,
 )
+from ...schemas.dive_site import OPENSTREETMAP
 from ...schemas.lookup import LookupUntil
 from ...services.cache_invalidation import (
     invalidate_certification_caches,
@@ -43,13 +39,11 @@ from ...services.cache_invalidation import (
     invalidate_gear_caches,
     invalidate_trip_caches,
 )
-from ...services.listings import load_listings
+from ...services.listings import load_listings, offers_listings
 from ...services.listings import matching as matching_listings
 from ..idempotency import IdempotentCreate
 
 router = APIRouter(tags=["contacts"])
-
-_NAME_TAKEN = "A contact with this name already exists"
 
 _ADDRESS_COLUMNS = frozenset(f"{CONTACT_ADDRESS_PREFIX}{field}" for field in ADDRESS_FIELDS)
 
@@ -72,8 +66,9 @@ _contact_cache: OwnedResourceCache[ContactReadInternal, ContactRead] = OwnedReso
     resource_name="contacts",
     crud=crud_contacts,
     to_public=lambda db_contact, user_uuid: _to_public_contact(db_contact, user_uuid=user_uuid),
-    sort_columns="name",
-    sort_orders="asc",
+    # The row after the name, so two contacts of one name keep their places across pages.
+    sort_columns=["name", "id"],
+    sort_orders=["asc", "asc"],
     search_columns=CONTACT_SEARCH_COLUMNS,
 )
 
@@ -109,28 +104,23 @@ async def write_contact(
     """Create a contact - a dive center, a school, a shop, a place stayed at - for the
     authenticated user.
 
-    Names are unique per user, case-insensitively, so a second "Blue Ocean" is a 422.
-    `roles` is a set in any order and comes back in vocabulary order with duplicates
+    A name the caller already has on another contact is taken: two contacts may share a
+    name. `roles` is a set in any order and comes back in vocabulary order with duplicates
     folded; it may be empty. `links` keep their order, at most 20, an address named twice
     kept once; each is an absolute http or https address with no whitespace. `address` is
     optional, and when present needs its `country`. `latitude` and `longitude` are optional
-    and come together, or the create is a 422.
+    and come together, or the create is a 422. `external_ids` are the contact's entries in
+    registries outside the logbook, such as the `openstreetmap` entry of a listing from
+    `GET /contacts/lookup`; an entry named twice is kept once, and an identifier not of its
+    registry's form is a 422. Two contacts may carry the same entry.
     """
-    if await contact_name_exists(db=db, user_id=current_user["id"], name=contact.name):
-        raise DuplicateValueException(_NAME_TAKEN)
-
     contact_internal = ContactCreateInternal(
         **contact.model_dump(exclude={"address"}),
         **address_columns(contact.address),
         user_id=current_user["id"],
     )
-    created = await write_or_duplicate(
-        db,
-        crud_contacts.create(
-            db=db, object=contact_internal, schema_to_select=ContactReadInternal, return_as_model=True
-        ),
-        CONTACT_NAME_KEY,
-        _NAME_TAKEN,
+    created = await crud_contacts.create(
+        db=db, object=contact_internal, schema_to_select=ContactReadInternal, return_as_model=True
     )
     await invalidate_contact_caches(current_user["id"])
 
@@ -149,7 +139,7 @@ async def read_contacts(
         Query(max_length=255, description="Case-insensitive substring match on the name or the address's city"),
     ] = None,
 ) -> dict:
-    """List the caller's contacts by name.
+    """List the caller's contacts by name, two of one name oldest first.
 
     `search` matches a case-insensitive substring of the name or the city. Out-of-range
     pagination is clamped, not rejected.
@@ -176,6 +166,17 @@ _LOOKUP_COLUMNS = (
 )
 
 
+async def _offered_listings(
+    db: AsyncSession, user_id: int, search: str | None, position: tuple[float, float] | None
+) -> list[dict[str, Any]]:
+    """The listings a search finds, less those already among the caller's contacts by their
+    `openstreetmap` entry. Nothing else about a contact is matched against a listing."""
+    if not offers_listings(search):
+        return []
+    saved = await identifiers_on_contacts(db, user_id, OPENSTREETMAP)
+    return matching_listings(search, position, load_listings(), saved)
+
+
 async def _lookup_contacts(
     *,
     user_id: int,
@@ -196,7 +197,7 @@ async def _lookup_contacts(
     position = None if latitude is None or longitude is None else (latitude, longitude)
     if listings_only:
         alone = paginated_response(crud_data={"data": [], "total_count": 0}, page=page, items_per_page=items_per_page)
-        return {**alone, "listings": matching_listings(search, position, load_listings())}
+        return {**alone, "listings": await _offered_listings(db, user_id, search, position)}
     conditions: tuple[Any, ...] = (
         _contact_cache.search_conditions(user_id=user_id, term=search) if search else (Contact.user_id == user_id,)
     )
@@ -218,12 +219,13 @@ async def _lookup_contacts(
         for row in data["data"]
     ]
     response: dict[str, Any] = paginated_response(crud_data=data, page=page, items_per_page=items_per_page)
-    response["listings"] = [] if response["has_more"] else matching_listings(search, position, load_listings())
+    response["listings"] = [] if response["has_more"] else await _offered_listings(db, user_id, search, position)
     return response
 
 
 # The listings' order depends on the position and the rows on `listings_only`, so both are part of the
-# key. The listings are the same for every caller, but the page they follow is the caller's.
+# key. Which listings are offered depends on the caller's contacts, which every contact write drops
+# this key over.
 _lookup = _contact_cache.lookup(_lookup_contacts, also_keyed_on=("latitude", "longitude", "listings_only"))
 
 
@@ -259,10 +261,13 @@ async def lookup_contacts(
 
     `listings` holds the listings the search finds: dive centres, dive shops and dive clubs as
     OpenStreetMap publishes them, offered to make a contact from. A listing is nobody's record and
-    the same for every caller, has no uuid, and carries the members a contact's create takes, so
-    copying every member but `attribution` into `POST /contact` makes a contact of it. It is
-    empty unless `search`, trimmed, holds at least two characters and this page is where the
-    caller's contacts end (`has_more` is false); it holds at most 10 listings and is not paged.
+    has no uuid, and carries the members a contact's create takes, its `openstreetmap` entry in
+    `external_ids` among them, so copying every member but `attribution` into `POST /contact`
+    makes a contact of it. A listing whose entry one of the caller's contacts carries is not
+    offered, and the next answer after a contact is saved, changed or deleted reflects it; no
+    other member of a contact is matched against a listing. It is empty unless `search`, trimmed,
+    holds at least two characters and this page is where the caller's contacts end (`has_more`
+    is false); it holds at most 10 listings and is not paged.
     A listing matches when the search, ignoring case and accents, is found in its name or its
     city. Where `latitude` and `longitude` are sent, listings within 100 km come first; then a
     name equal to the search, starting with it, containing it, and a match on the city alone;
@@ -340,27 +345,20 @@ async def patch_contact(
 ) -> dict[str, str]:
     """Partially update a contact; omitted fields are left untouched.
 
-    404 unless the caller owns it. Renaming to a name the caller already has on another
-    contact is a 422. An explicit `null` clears the phone, the email or the address; naming
-    `address` replaces the stored one whole. `roles` replaces the set, and `links` the list.
-    `latitude` and `longitude` are named together or not at all - one alone is a 422 - and
-    both `null` clears the position.
+    404 unless the caller owns it. A name another of the caller's contacts holds is taken.
+    An explicit `null` clears the phone, the email or the address; naming `address` replaces
+    the stored one whole. `roles` replaces the set, `links` the list and `external_ids` the
+    registry entries, which cannot be `null`. `latitude` and `longitude` are named together or
+    not at all - one alone is a 422 - and both `null` clears the position.
     """
     db_contact = await _get_owned_contact(db, uuid, current_user)
-
-    if values.name is not None and await contact_name_exists(
-        db=db, user_id=db_contact.user_id, name=values.name, exclude_id=db_contact.id
-    ):
-        raise DuplicateValueException(_NAME_TAKEN)
 
     update_data = values.model_dump(exclude_unset=True, exclude={"address"})
     if "address" in values.model_fields_set:
         update_data |= address_columns(values.address)
 
     if update_data:
-        await write_or_duplicate(
-            db, crud_contacts.update(db=db, object=update_data, uuid=uuid), CONTACT_NAME_KEY, _NAME_TAKEN
-        )
+        await crud_contacts.update(db=db, object=update_data, uuid=uuid)
         await invalidate_contact_caches(db_contact.user_id)
 
     return {"message": "Contact updated"}

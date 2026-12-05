@@ -80,10 +80,10 @@ reading the XSD, and each is exported in `logbook.divejson`/CSV instead:
 - **A link's label, and the links of a trip, a course and a gear item.** `<homepage>` is a
   bare address, and only a contact block has one: a gear item's `<manufacturer>` takes a
   contact block, but a manual's address there would say it is the maker's homepage.
-- **A contact's position.** None of `divebaseType`, `shopType` and a part's
+- **A contact's position and external ids.** None of `divebaseType`, `shopType` and a part's
   `<accomodation>` carries a `<geography>`, and `addressType` holds no coordinates. A trip
   part's own `<geography>` is the part's place, not the contact's, so the position goes
-  nowhere.
+  nowhere; and UDDF names no registry, as for a site's below.
 - **A site's tags, external ids, water type and entry types.** No element for any of them:
   `<sitedata>`'s `<density>` is a number and UDDF names no registry, no entry and no label.
   Its other names, its altitude and its depth range do have a slot, and go out.
@@ -775,8 +775,8 @@ class _Stays:
     A part's accommodation goes out as an inline `<accomodation>` copy, which a reader folds
     back into its contact by trimmed, case-folded **name** - so where two contacts share one,
     a copy of either would come back as whichever the reader met first, and a part staying
-    at one of them gets no copy. Rare from this app, whose names are unique
-    case-insensitively, but two can still differ in surrounding whitespace.
+    at one of them gets no copy. Two businesses often share a name, so a diver may hold two
+    contacts of one.
     """
 
     bundle: ExportBundle
