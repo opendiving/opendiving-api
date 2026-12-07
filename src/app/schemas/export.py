@@ -218,7 +218,8 @@ class ExportDiver(PublicUUIDSchema):
     through the app - which is the whole reason the presets ride along too, UI configuration or
     not.
     The diver's `tags` ride there for the same promise: a tag on no live dive is on no
-    dive's `tags`, and still in the account.
+    dive's `tags`, and still in the account. So do the `agency_memberships` - each `{agency,
+    number, website}` in the diver's order - until the format has a member for them.
     """
 
     name: str

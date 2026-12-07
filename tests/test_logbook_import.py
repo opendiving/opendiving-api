@@ -51,7 +51,12 @@ from src.app.crud.crud_checkin_details import read_checkin_details
 from src.app.models.account_disconnect import AccountDisconnect
 from src.app.models.certification import Certification
 from src.app.models.certification_file import CertificationFile
-from src.app.models.checkin_details import CheckinDetails, CheckinEmergencyContact, CheckinInsurancePolicy
+from src.app.models.checkin_details import (
+    CheckinAgencyMembership,
+    CheckinDetails,
+    CheckinEmergencyContact,
+    CheckinInsurancePolicy,
+)
 from src.app.models.contact import Contact
 from src.app.models.course import Course
 from src.app.models.course_person import CoursePerson
@@ -4766,6 +4771,10 @@ FILLED_CHECK_IN: dict[str, Any] = {
         {"provider": "DAN Europe", "number": "DE-4471902", "expires_on": date(2027, 6, 30)},
         {"provider": "DiveAssure", "number": "DA-1", "expires_on": date(2028, 1, 31)},
     ],
+    "agency_memberships": [
+        {"agency": "PADI", "number": "2211AB4471", "website": "https://www.padi.com"},
+        {"agency": "Verband Deutscher Sporttaucher", "number": None, "website": None},
+    ],
 }
 EMPTY_CHECK_IN = CheckinDetailsRead().model_dump()
 
@@ -4784,6 +4793,8 @@ def _fill_check_in(db: Session, user: Any, **members: Any) -> None:
         db.add(CheckinEmergencyContact(user_id=user.id, position=position, **contact))
     for position, policy in enumerate(members.get("insurance_policies", [])):
         db.add(CheckinInsurancePolicy(user_id=user.id, position=position, **policy))
+    for position, membership in enumerate(members.get("agency_memberships", [])):
+        db.add(CheckinAgencyMembership(user_id=user.id, position=position, **membership))
     db.commit()
 
 
@@ -4831,7 +4842,14 @@ class TestTheCheckInDetails:
         plan = await _review(async_db, destination.id, document)
         details = _details(plan)
 
-        assert list(details) == ["email", "phone", "date_of_birth", "emergency_contacts", "insurance_policies"]
+        assert list(details) == [
+            "email",
+            "phone",
+            "date_of_birth",
+            "emergency_contacts",
+            "insurance_policies",
+            "agency_memberships",
+        ]
         assert {member: entry.account for member, entry in details.items()} == EMPTY_CHECK_IN
         assert {member: entry.model_dump()["proposed"] for member, entry in details.items()} == FILLED_CHECK_IN
         assert plan.check_in_values == {}
@@ -4848,6 +4866,7 @@ class TestTheCheckInDetails:
                 "phone": "+20 100 123 4567",
                 "emergency_contacts": [{"name": "Grace Hopper", "phone": "+1 202 555 0199"}],
                 "insurance_policies": [],
+                "agency_memberships": [{"agency": "PADI", "number": "2211AB4471"}],
             }
         )
 
@@ -4857,9 +4876,10 @@ class TestTheCheckInDetails:
             "date_of_birth": date(1988, 4, 12),
             "phone": "+20 100 123 4567",
             "emergency_contacts": [{"name": "Grace Hopper", "phone": "+1 202 555 0199", "relationship": None}],
+            "agency_memberships": [{"agency": "PADI", "number": "2211AB4471", "website": None}],
         }
         # The empty policy list replaces an empty one, and changes nothing.
-        assert [note.code for note in plan.notes].count(ImportNoteCode.CHECK_IN_DETAIL_WRITTEN) == 3
+        assert [note.code for note in plan.notes].count(ImportNoteCode.CHECK_IN_DETAIL_WRITTEN) == 4
 
     @pytest.mark.asyncio
     async def test_nothing_submitted_writes_nothing(self, db: Session, async_db: AsyncSession) -> None:
@@ -6775,3 +6795,42 @@ class TestLinks:
         assert imported.links == unlabelled
         (person,) = (await async_db.execute(select(Person).where(Person.user_id == destination.id))).scalars().all()
         assert person.links == unlabelled
+
+
+class TestTheAgencyMembershipsUnderTheProducerKey:
+    """Read from this app's own key alone, each row held to what a save takes: any JSON is
+    well-formed there, so a bad row is dropped with a note, never raised on."""
+
+    @pytest.mark.asyncio
+    async def test_a_row_a_save_would_refuse_is_dropped_with_a_note(self, db: Session, async_db: AsyncSession) -> None:
+        document = _diver_document(
+            extensions={
+                "opendiving": {
+                    "agency_memberships": [
+                        {"agency": "SSI", "number": "SSI-1"},
+                        {"agency": " "},
+                        {"agency": "GUE", "website": "not a url"},
+                        "PADI",
+                    ]
+                }
+            }
+        )
+
+        plan = await _review(async_db, create_user(db).id, document)
+
+        assert _details(plan)["agency_memberships"].model_dump()["proposed"] == [
+            {"agency": "SSI", "number": "SSI-1", "website": None}
+        ]
+        assert len(_dropped(plan)) == 3
+
+    @pytest.mark.asyncio
+    async def test_another_producer_s_key_and_a_malformed_entry_offer_nothing(
+        self, db: Session, async_db: AsyncSession
+    ) -> None:
+        for extensions in (
+            {"other": {"agency_memberships": [{"agency": "SSI"}]}},
+            {"opendiving": {"agency_memberships": "SSI"}},
+        ):
+            plan = await _review(async_db, create_user(db).id, _diver_document(extensions=extensions))
+
+            assert "agency_memberships" not in _details(plan)

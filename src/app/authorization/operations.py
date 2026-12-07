@@ -62,6 +62,7 @@ OPERATIONS = (
     Operation("erase_person", "DELETE", "/api/v1/person/{uuid}", ("people:delete",)),
     Operation("disconnect_person", "POST", "/api/v1/person/{uuid}/disconnect", ("people:write",)),
     Operation("read_person_avatar", "GET", "/api/v1/person/{uuid}/avatar", ("people:read",), result_kind="file"),
+    Operation("read_person_agency_memberships", "GET", "/api/v1/person/{uuid}/agency-memberships", ("people:read",)),
     Operation("read_added_you", "GET", "/api/v1/people/added-you", ("people:read",)),
     Operation(
         "read_added_you_avatar",

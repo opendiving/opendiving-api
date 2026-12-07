@@ -461,6 +461,13 @@ def _diver(bundle: ExportBundle, paths: ArchivePaths | None) -> ExportDiver:
                 # Every tag by name, so one on no live dive is in the document too - it is in
                 # the account, and the Tags card lists it.
                 "tags": [tag.name for tag in bundle.tags],
+                # Logbook data the format has no core member for yet, so under this key until
+                # it does; written only when there is one, as the core lists are.
+                **(
+                    {"agency_memberships": [m.model_dump(exclude_none=True) for m in details.agency_memberships]}
+                    if details.agency_memberships
+                    else {}
+                ),
             }
         },
     )

@@ -23,7 +23,8 @@ async def read_own_checkin_details(
     db: Annotated[AsyncSession, Depends(async_get_db)],
 ) -> CheckinDetailsRead:
     """What the diver gives a dive shop's desk: the email they give out, a phone, a date of
-    birth, their emergency contacts in call order and their insurance policies.
+    birth, their emergency contacts in call order, their insurance policies and their agency
+    memberships.
 
     An account that has saved nothing answers the empty object - nulls and empty lists -
     never a 404. The sign-in address is never here, and nothing defaults the object's
@@ -42,9 +43,11 @@ async def patch_own_checkin_details(
 
     A key present replaces its member: a scalar with its value, `null` clearing it; a list
     as a unit, in the order sent, `[]` clearing it. A key absent leaves its member alone, so
-    a surface sends the group it edits and nothing else. A contact without a name or a policy
-    without a provider is a 422 naming the row, and an optional text member sent blank is
-    stored as null. Each list holds at most five rows.
+    a surface sends the group it edits and nothing else. A contact without a name, a policy
+    without a provider or a membership without an agency is a 422 naming the row, and so is a
+    membership website that is not an absolute http or https URL; an optional text member sent
+    blank is stored as null. The contacts and the policies hold at most five rows each, the
+    memberships ten.
 
     Saving the policies keeps a renewal reminder already sent for a policy whose provider
     and expiry are unchanged, and re-arms it for one whose expiry moved.

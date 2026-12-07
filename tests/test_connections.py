@@ -1,6 +1,6 @@
 """What a tie between a person and an account shows the other side: *Added you* with its Hide
-and Disconnect, a person's own Disconnect, and the three routes that serve a connected
-account's picture to somebody who is not its owner.
+and Disconnect, a person's own Disconnect, the three routes that serve a connected account's
+picture to somebody who is not its owner, and the one that serves its agency memberships.
 
 All against Postgres: what is listed, who may see a picture and what a cut leaves behind are
 `WHERE` clauses and a transaction, which a mock evaluates none of. Making a tie by a person
@@ -23,10 +23,12 @@ from src.app.api.v1 import connect_links as connect_links_module
 from src.app.api.v1 import people as people_module
 from src.app.core.exceptions.http_exceptions import NotFoundException
 from src.app.core.worker.functions import _purge_one_account
+from src.app.crud.crud_checkin_details import write_checkin_details
 from src.app.models.account_disconnect import AccountDisconnect
 from src.app.models.connect_link import ConnectLink
 from src.app.models.person import Person
 from src.app.models.user import User
+from src.app.schemas.checkin_details import CheckinDetailsUpdate
 from src.app.services.connect_links import new_connect_link_token
 from tests.conftest import db_available
 from tests.helpers.generators import create_person, create_user, create_user_picture
@@ -352,3 +354,47 @@ class TestTheSignedInRead:
         }
         assert (theirs_read.is_yours, theirs_read.person_uuid) == (True, None)  # type: ignore[union-attr]
         assert (stranger_read.is_yours, stranger_read.person_uuid) == (False, None)  # type: ignore[union-attr]
+
+
+class TestTheAgencyMemberships:
+    """Shown to whoever has the account connected, on the picture's terms: while the tie
+    stands, and not once it has asked to be deleted."""
+
+    @pytest.mark.asyncio
+    async def test_a_connected_person_shows_the_account_s_memberships_until_the_tie_or_the_account_goes(
+        self, db: Session, async_db: AsyncSession, diver: User
+    ) -> None:
+        cutting, leaving, unconnected = create_user(db), create_user(db), create_person(db, diver)
+        memberships = [
+            {"agency": "PADI", "number": "2211AB4471", "website": "https://www.padi.com"},
+            {"agency": "Verband Deutscher Sporttaucher", "number": None, "website": None},
+        ]
+        for account in (cutting, leaving):
+            await write_checkin_details(
+                async_db,
+                user_id=account.id,
+                values=CheckinDetailsUpdate.model_validate({"agency_memberships": memberships}),
+            )
+        cut_by_you, kept = (create_person(db, diver, connected_to=account).uuid for account in (cutting, leaving))
+        unconnected_uuid = unconnected.uuid
+
+        async def ask(person_uuid: Any) -> list[dict[str, Any]]:
+            shown = await people_module.read_person_agency_memberships(_request(), person_uuid, _as(diver), async_db)
+            return [membership.model_dump() for membership in shown]
+
+        assert await ask(cut_by_you) == memberships
+        assert await ask(unconnected_uuid) == []
+        await people_module.disconnect_person(fake_request(), cut_by_you, _as(diver), async_db)
+        assert await ask(cut_by_you) == []
+        assert await ask(kept) == memberships
+        _leave(db, leaving)
+        assert await ask(kept) == []
+
+    @pytest.mark.asyncio
+    async def test_someone_elses_person_is_a_404(
+        self, db: Session, async_db: AsyncSession, diver: User, other_diver: User
+    ) -> None:
+        theirs = create_person(db, other_diver, connected_to=create_user(db))
+
+        with pytest.raises(NotFoundException):
+            await people_module.read_person_agency_memberships(_request(), theirs.uuid, _as(diver), async_db)

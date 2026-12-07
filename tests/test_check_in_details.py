@@ -33,6 +33,7 @@ from src.app.crud.crud_users import read_account
 from src.app.models.checkin_details import CheckinDetails, CheckinEmergencyContact, CheckinInsurancePolicy
 from src.app.models.user import User
 from src.app.schemas.checkin_details import (
+    MAX_AGENCY_MEMBERSHIPS,
     MAX_EMERGENCY_CONTACTS,
     MAX_INSURANCE_POLICIES,
     CheckinDetailsRead,
@@ -65,6 +66,10 @@ FILLED: dict[str, Any] = {
     "insurance_policies": [
         {"provider": "DAN Europe", "number": "DE-4471902", "expires_on": "2027-06-30"},
         {"provider": "DiveAssure", "number": None, "expires_on": None},
+    ],
+    "agency_memberships": [
+        {"agency": "PADI", "number": "2211AB4471", "website": "https://www.padi.com"},
+        {"agency": "Verband Deutscher Sporttaucher", "number": None, "website": None},
     ],
 }
 
@@ -172,7 +177,7 @@ class TestTheBody:
         assert member in values.model_fields_set
         assert getattr(values, member) is None
 
-    @pytest.mark.parametrize("member", ["emergency_contacts", "insurance_policies"])
+    @pytest.mark.parametrize("member", ["emergency_contacts", "insurance_policies", "agency_memberships"])
     def test_a_list_is_cleared_with_an_empty_one_and_refuses_a_null(self, member: str) -> None:
         assert getattr(CheckinDetailsUpdate.model_validate({member: []}), member) == []
         with pytest.raises(ValidationError, match="cannot be null"):
@@ -193,6 +198,14 @@ class TestTheBody:
         assert values.emergency_contacts is not None and values.insurance_policies is not None
         assert values.emergency_contacts[0].model_dump() == {"name": "Grace", "phone": None, "relationship": None}
         assert values.insurance_policies[0].number is None
+
+    def test_a_membership_s_blank_number_and_website_are_null(self) -> None:
+        values = CheckinDetailsUpdate.model_validate(
+            {"agency_memberships": [{"agency": " SSI ", "number": " ", "website": ""}]}
+        )
+
+        assert values.agency_memberships is not None
+        assert values.agency_memberships[0].model_dump() == {"agency": "SSI", "number": None, "website": None}
 
     def test_an_email_is_an_address(self) -> None:
         with pytest.raises(ValidationError):
@@ -220,6 +233,19 @@ class TestTheRefusals:
             (
                 {"insurance_policies": [{"provider": "A"}] * (MAX_INSURANCE_POLICIES + 1)},
                 ["body", "insurance_policies"],
+            ),
+            ({"agency_memberships": [{"agency": " ", "number": "1"}]}, ["body", "agency_memberships", 0, "agency"]),
+            (
+                {"agency_memberships": [{"agency": "SSI", "website": "www.divessi.com"}]},
+                ["body", "agency_memberships", 0, "website"],
+            ),
+            (
+                {"agency_memberships": [{"agency": "SSI", "website": "javascript:alert(1)"}]},
+                ["body", "agency_memberships", 0, "website"],
+            ),
+            (
+                {"agency_memberships": [{"agency": "A"}] * (MAX_AGENCY_MEMBERSHIPS + 1)},
+                ["body", "agency_memberships"],
             ),
             ({"date_of_birth": (datetime.now(UTC).date() + timedelta(days=2)).isoformat()}, ["body", "date_of_birth"]),
             ({"insurance_policies": [{"provider": "DAN", "expires_on": "soon"}]}, None),
@@ -249,6 +275,7 @@ class TestTheReadShape:
             "date_of_birth": None,
             "emergency_contacts": [],
             "insurance_policies": [],
+            "agency_memberships": [],
         }
 
 

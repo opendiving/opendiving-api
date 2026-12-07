@@ -5,7 +5,7 @@ from .authentication_provider import AuthenticationProvider
 from .authentication_request import AuthenticationRequest
 from .certification import Certification
 from .certification_file import CertificationFile
-from .checkin_details import CheckinDetails, CheckinEmergencyContact, CheckinInsurancePolicy
+from .checkin_details import CheckinAgencyMembership, CheckinDetails, CheckinEmergencyContact, CheckinInsurancePolicy
 from .checkin_link import CheckinLink
 from .connect_link import ConnectLink
 from .contact import Contact
