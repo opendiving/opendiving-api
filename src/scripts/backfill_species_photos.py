@@ -15,10 +15,10 @@ reason `photo_fetched_at` is stamped on a failed attempt. A species whose fetch 
 out* is the exception and is deliberately left for the next run: nothing was established about
 it, so writing a no-photo verdict would be a claim nobody checked.
 
-**Upgrading from a build whose photo fence refused Commons' thumbnail host? Run `--force`
-once.** Every species attempted under that build carries a stamped `photo_fetched_at` and no
-photo, so an ordinary run skips all of them - the predicate below reads them as asked and
-answered. `--force` is the whole remedy and no narrower flag is offered on purpose: a row
+**Retrying broader taxa after the representative-image selection fix, or upgrading from a
+build whose photo fence refused Commons' thumbnail host? Run `--force` once.** A declined
+attempt carries a stamped `photo_fetched_at` and no photo, so an ordinary run skips it - the
+predicate below reads it as asked and answered. `--force` is the whole remedy and no narrower flag is offered on purpose: a row
 poisoned that way is **byte-for-byte identical** to a species the selection rule refused on
 its merits, both being a stamped timestamp over a null `photo_storage_key`, so a
 "retry only the failures" predicate could not tell them apart and would promise a precision it

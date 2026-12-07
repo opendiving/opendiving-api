@@ -4530,15 +4530,18 @@ P18 is multi-valued, an extra value can be a different animal, and rank rarely s
 `services/species_photos.py` reads file titles in this order, after `species_service` has dropped
 `deprecated` statements: drop non-raster extensions; one candidate, use it; one `preferred`, use it;
 keep only titles containing the taxon name or its specific epithet; if any survive, prefer one
-beginning with the taxon name, else the first in statement order; none, no photo.
+beginning with the taxon name, else the first in statement order. With no matching title, a known
+rank above species uses the first representative image on its own item; species, lower ranks and
+unknown ranks keep no photo. Family and order images usually name a member rather than the group, so
+requiring the group name rejects their representative photographs.
 
 The survivors step is not optional: stopping at "exactly one survives" loses ties where both name
 the taxon, and choosing between those cannot pick a different animal. The match uses the P225 of the
 item examined, not the stored name; the synonym-retry path makes them differ.
 
-No reliable photo means no photo. Genus fallback is rejected: *Acropora* has hundreds of species a
-diver cannot separate, so a genus photo is another animal in a logbook whose claim is "this is what
-I saw".
+No reliable species photo means no photo. Falling back to a different taxon is rejected: *Acropora*
+has hundreds of species a diver cannot separate, so a genus photo is another animal in a logbook
+whose claim is "this is what I saw".
 
 ## A synonym's item can hold the photo the accepted item lacks
 
