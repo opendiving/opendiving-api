@@ -70,3 +70,24 @@ class CheckinInsurancePolicy(Base):
     notified_for: Mapped[date | None] = mapped_column(Date, default=None)
 
     __table_args__ = (Index("ix_checkin_insurance_policy_user_id_position", "user_id", "position"),)
+
+
+class CheckinAgencyMembership(Base):
+    """One membership with a training agency or diving federation, in the diver's order, on
+    `CheckinEmergencyContact`'s terms.
+
+    The agency is free text, not `CertificationAgency`: a membership is held with whoever
+    issued it - a national federation, a club, an agency the vocabulary lacks - and a desk
+    reads the name as printed. `website` is where the desk looks the number up.
+    """
+
+    __tablename__ = "checkin_agency_membership"
+
+    id: Mapped[int] = mapped_column("id", autoincrement=True, nullable=False, primary_key=True, init=False)
+    user_id: Mapped[int] = mapped_column(ForeignKey("user.id", ondelete="CASCADE"))
+    position: Mapped[int] = mapped_column(Integer)
+    agency: Mapped[str] = mapped_column(String(255))
+    number: Mapped[str | None] = mapped_column(String(64), default=None)
+    website: Mapped[str | None] = mapped_column(String(512), default=None)
+
+    __table_args__ = (Index("ix_checkin_agency_membership_user_id_position", "user_id", "position"),)

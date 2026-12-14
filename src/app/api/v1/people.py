@@ -10,7 +10,8 @@ The lists are one query over tens of rows. What a person's *delete* changes is i
 cached reads, and those are dropped here.
 
 The pictures are served by `api.account_avatar`, each route deciding whether the caller may
-see that account's: while the tie stands, and never once it has asked to be deleted.
+see that account's: while the tie stands, and never once it has asked to be deleted. A connected
+account's agency memberships are shown on the same terms.
 """
 
 import uuid as uuid_pkg
@@ -28,6 +29,7 @@ from ...api.dependencies import fetch_owned_or_raise, get_current_user
 from ...core.db.database import async_get_db
 from ...core.exceptions.http_exceptions import DuplicateValueException, NotFoundException
 from ...core.utils.pagination import ItemsPerPageQuery, PageQuery, clamp_pagination
+from ...crud.crud_checkin_details import read_agency_memberships
 from ...crud.crud_lookups import get_lookup_page
 from ...crud.crud_people import (
     PERSON_NAME_KEY,
@@ -44,6 +46,7 @@ from ...models.account_disconnect import AccountDisconnect
 from ...models.dive_person import DivePerson
 from ...models.person import Person
 from ...models.user import User
+from ...schemas.checkin_details import AgencyMembership
 from ...schemas.lookup import LookupUntil, lookup_bound
 from ...schemas.person import (
     AddedYouRow,
@@ -299,6 +302,16 @@ async def disconnect_person(
     return await _read(db, db_person.id)
 
 
+async def _shown_account(db: AsyncSession, person: PersonReadInternal) -> int | None:
+    """The account a person shows the caller, while the tie stands and the account has not
+    asked to be deleted."""
+    if person.connected_user_id is None or await db.scalar(
+        select(User.is_deleted).where(User.id == person.connected_user_id)
+    ):
+        return None
+    return person.connected_user_id
+
+
 @router.get("/person/{uuid}/avatar", responses={404: {"description": "Not connected, no picture, or not yours"}})
 async def read_person_avatar(
     request: Request,
@@ -316,12 +329,25 @@ async def read_person_avatar(
     `PersonRead.avatar_sha256` as `v`, which the server ignores.
     """
     db_person = await _get_owned_person(db, uuid, current_user)
-    account_id = None
-    if db_person.connected_user_id is not None and not await db.scalar(
-        select(User.is_deleted).where(User.id == db_person.connected_user_id)
-    ):
-        account_id = db_person.connected_user_id
-    return await serve_account_avatar(request, db, account_id=account_id)
+    return await serve_account_avatar(request, db, account_id=await _shown_account(db, db_person))
+
+
+@router.get("/person/{uuid}/agency-memberships", response_model=list[AgencyMembership])
+async def read_person_agency_memberships(
+    request: Request,
+    uuid: uuid_pkg.UUID,
+    current_user: Annotated[dict, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(async_get_db)],
+) -> list[AgencyMembership]:
+    """The agency memberships of the account one of the caller's people is connected to, in
+    that diver's order: each agency's name, the member number and the agency's website.
+
+    An empty list when the person is not connected, the account has saved none, or it has
+    asked to be deleted. 404 when the person is not the caller's.
+    """
+    db_person = await _get_owned_person(db, uuid, current_user)
+    account_id = await _shown_account(db, db_person)
+    return [] if account_id is None else await read_agency_memberships(db, user_id=account_id)
 
 
 @router.get("/people/added-you", response_model=PaginatedListResponse[AddedYouRow])

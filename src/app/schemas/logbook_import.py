@@ -46,7 +46,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 from ..core.utils.datetime_offset import full_date_is_a_date
 from .certification import CertificationAgency
-from .checkin_details import CheckinDetailsUpdate, EmergencyContact, InsurancePolicy
+from .checkin_details import AgencyMembership, CheckinDetailsUpdate, EmergencyContact, InsurancePolicy
 from .contact import ADDRESS_POSTCODE_MAX, CONTACT_EMAIL_MAX, ContactRole
 from .course import CourseStatus
 from .dive import (
@@ -1064,12 +1064,22 @@ class ImportInsurancePoliciesDetail(BaseModel):
     proposed: list[InsurancePolicy]
 
 
+class ImportAgencyMembershipsDetail(BaseModel):
+    """Proposed as a list, on `ImportEmergencyContactsDetail`'s terms. Read from this app's own
+    export alone, which carries them under its producer key."""
+
+    detail: Literal["agency_memberships"] = "agency_memberships"
+    account: list[AgencyMembership]
+    proposed: list[AgencyMembership]
+
+
 ImportCheckInDetail = Annotated[
     ImportEmailDetail
     | ImportPhoneDetail
     | ImportDateOfBirthDetail
     | ImportEmergencyContactsDetail
-    | ImportInsurancePoliciesDetail,
+    | ImportInsurancePoliciesDetail
+    | ImportAgencyMembershipsDetail,
     Field(discriminator="detail"),
 ]
 
@@ -1136,7 +1146,7 @@ class ImportPortraitChoice(BaseModel):
 # served as it was stored and never validated again, so a change to any model below - or to
 # what they embed - owes this a bump and a call on the rows already stored: migrate them to the
 # new shape, or retire them. `tests/test_logbook_import_held.py` fails until the number moves.
-REVIEW_SHAPE = 4
+REVIEW_SHAPE = 5
 
 
 class LogbookImportStatus(StrEnum):

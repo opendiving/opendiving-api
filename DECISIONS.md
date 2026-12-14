@@ -7584,3 +7584,13 @@ a discriminated union's branch takes its mapping value, its name on the wire: un
 changed at once read as branches added, with no member named. A union of several `$ref` branches
 with no discriminator keeps the raw comparison, its branches having no other name. Rejected: `!` on
 every such rename, documented as a known false positive.
+
+## Agency memberships are free text, check-in details, and shown to connected divers
+
+A diver's memberships - agency, member number, the agency's website - are the third list of the
+check-in details (`checkin_agency_membership`, ten rows), so the check-in page prints them and a
+`PATCH` replaces them whole. The agency is free text, not `CertificationAgency`: a membership is
+held with a federation or club the vocabulary lacks as often as with an agency in it, and no logo is
+stored. `GET /person/{uuid}/agency-memberships` shows them to whoever has the account connected, on
+the picture's terms. The export carries them under the producer key until DiveJSON §6.1 has a
+member. *Rejected:* a closed agency list; a per-row sharing switch.
