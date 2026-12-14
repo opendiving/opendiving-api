@@ -2383,7 +2383,7 @@ def _choose_from_synonym_items(
         for item in items
         if (
             chosen := species_photos.choose_photo_file(
-                species_photos.photograph_candidates(item.images), taxon_name=item.scientific_name
+                species_photos.photograph_candidates(item.images), taxon_name=item.scientific_name, taxon_rank=item.rank
             )
         )
         is not None
@@ -2470,7 +2470,7 @@ async def fetch_species_photo(
     try:
         candidates = species_photos.photograph_candidates(entity.images) if entity is not None else []
         file_title = (
-            species_photos.choose_photo_file(candidates, taxon_name=entity.scientific_name)
+            species_photos.choose_photo_file(candidates, taxon_name=entity.scientific_name, taxon_rank=entity.rank)
             if entity is not None
             else None
         )

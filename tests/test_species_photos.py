@@ -115,6 +115,31 @@ class TestWhatCountsAsAPhotograph:
 class TestChoosingThePhoto:
     """Steps 2-6, over the shapes the live 42-species sample actually contains."""
 
+    @pytest.mark.parametrize(
+        ("name", "rank", "first", "second"),
+        [
+            ("Muraenidae", "Family", "Moray eel.jpg", "Gymnothorax meleagris head 1.jpg"),
+            ("Carcharhinidae", "Family", "Tiger shark.jpg", "Carcharhinus albimarginatus-shark.jpg"),
+            ("Nudibranchia", "Order", "Berghia coerulescens (Laurillard, 1830).jpg", "Janolus fuscus 4.jpg"),
+            ("Scorpaenidae", "Family", "Pterois antennata-3.jpg", "Grosserdrachenkopf-02.jpg"),
+            ("Sphyrnidae", "Family", "Hammerhead shark.jpg", "Hammerhead Shark - Marko Dimitrijevic.jpg"),
+            ("Acropora", "genus", "Coral colony.jpg", "Reef scene.jpg"),
+        ],
+    )
+    def test_broader_taxa_can_use_a_representative_image(self, name: str, rank: str, first: str, second: str) -> None:
+        assert choose_photo_file(_candidates(first, second), taxon_name=name, taxon_rank=rank) == first
+
+    @pytest.mark.parametrize("rank", [None, "unknown", "Species", "Subspecies", "Variety", "Forma"])
+    def test_uncertain_or_species_ranks_still_decline_ambiguous_images(self, rank: str | None) -> None:
+        assert (
+            choose_photo_file(
+                _candidates("Whitetip reef shark.jpg", "Carcharhinus albimarginatus.jpg"),
+                taxon_name="Triaenodon obesus",
+                taxon_rank=rank,
+            )
+            is None
+        )
+
     def test_a_single_candidate_is_used(self) -> None:
         assert choose_photo_file(_candidates("Some fish.jpg"), taxon_name="Amphiprion ocellaris") == "Some fish.jpg"
 
@@ -610,6 +635,24 @@ class TestFetchingAPhoto:
         assert photo.credit.license_name == "CC BY-SA 4.0"
         assert Image.open(io.BytesIO(photo.data)).format == "WEBP"
         assert len(photo.sha256) == 64
+
+    @pytest.mark.asyncio
+    async def test_the_pipeline_passes_the_entity_rank_to_the_selector(self) -> None:
+        entity = species_service._WikidataEntity(
+            qid="Q35076",
+            aphia_id=125431,
+            scientific_name="Muraenidae",
+            label=None,
+            aliases=(),
+            rank="Family",
+            images=tuple(_candidates("Moray eel.jpg", "Gymnothorax meleagris head 1.jpg")),
+        )
+        with _wikimedia(imageinfo=_imageinfo_payload(), image_bytes=plain_png(size=(500, 333))):
+            photo = await _fetch_photo(
+                scientific_name="Muraenidae", aphia_id=125431, entity=entity, synonym_aphia_ids=[]
+            )
+        assert photo is not None
+        assert photo.file == "Moray eel.jpg"
 
     @pytest.mark.asyncio
     async def test_the_bytes_are_fetched_from_the_thumbnail_host(self) -> None:
