@@ -227,7 +227,40 @@ def photograph_candidates(images: tuple[ImageCandidate, ...]) -> list[ImageCandi
     return [candidate for candidate in images if candidate.file.casefold().endswith(_PHOTOGRAPH_SUFFIXES)]
 
 
-def choose_photo_file(candidates: list[ImageCandidate], *, taxon_name: str | None) -> str | None:
+# Known ranks above species; an absent or unfamiliar rank keeps the species safety rule.
+_REPRESENTATIVE_PHOTO_RANKS = frozenset(
+    {
+        "kingdom",
+        "subkingdom",
+        "phylum",
+        "phylum (division)",
+        "subphylum",
+        "subphylum (subdivision)",
+        "superclass",
+        "class",
+        "subclass",
+        "infraclass",
+        "superorder",
+        "order",
+        "suborder",
+        "infraorder",
+        "parvorder",
+        "superfamily",
+        "family",
+        "subfamily",
+        "tribe",
+        "subtribe",
+        "genus",
+        "subgenus",
+        "section",
+        "subsection",
+    }
+)
+
+
+def choose_photo_file(
+    candidates: list[ImageCandidate], *, taxon_name: str | None, taxon_rank: str | None = None
+) -> str | None:
     """Steps 2-6: the one Commons file to use, or `None` to show no photo at all.
 
     **The rule is a sequence and every step earns its place**, which had to be measured rather
@@ -247,7 +280,11 @@ def choose_photo_file(candidates: list[ImageCandidate], *, taxon_name: str | Non
        epithet**, case-insensitively.
     5. If **any** survive, use one: those whose title *begins* with the taxon name first, then
        the first in statement order.
-    6. None survive - no photo.
+    6. None survive - use the first image for a known rank above species, otherwise no photo.
+
+    A broader taxon's own P18 images represent its members and usually name those members,
+    not the family or order. The fallback needs an explicit rank so a missing P105 cannot
+    weaken the species-level ambiguity check.
 
     **`taxon_name` is the P225 of the item being examined**, not the accepted name this
     instance stores, and the difference decides the flagship case. `Q169468`'s P225 is
@@ -288,7 +325,7 @@ def choose_photo_file(candidates: list[ImageCandidate], *, taxon_name: str | Non
     names = _taxon_match_terms(taxon_name)
     named = [candidate for candidate in candidates if _title_contains_any(candidate.file, names)]
     if not named:
-        return None
+        return candidates[0].file if (taxon_rank or "").casefold() in _REPRESENTATIVE_PHOTO_RANKS else None
 
     binomial = taxon_name.casefold()
     for candidate in named:
