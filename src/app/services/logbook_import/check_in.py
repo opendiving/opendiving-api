@@ -26,14 +26,19 @@ from typing import Any
 from pydantic import EmailStr, TypeAdapter, ValidationError
 
 from ...schemas.checkin_details import (
+    MAX_AGENCY_MEMBERSHIPS,
     MAX_EMERGENCY_CONTACTS,
     MAX_INSURANCE_POLICIES,
+    AgencyMembership,
+    AgencyMembershipInput,
     CheckinDetailsRead,
     EmergencyContact,
     InsurancePolicy,
     is_blank,
 )
+from ...schemas.export import DIVEJSON_PRODUCER_KEY
 from ...schemas.logbook_import import (
+    ImportAgencyMembershipsDetail,
     ImportCheckInDetail,
     ImportCheckInSubmission,
     ImportDateOfBirthDetail,
@@ -58,6 +63,7 @@ _LABELS = {
     "date_of_birth": "date of birth",
     "emergency_contacts": "emergency contacts",
     "insurance_policies": "insurance policies",
+    "agency_memberships": "agency memberships",
 }
 
 
@@ -110,7 +116,7 @@ def _anchored[R: (ImportEmergencyContact, ImportInsurance)](
     return kept
 
 
-def _matched[R: (EmergencyContact, InsurancePolicy)](document: list[R], account: list[R]) -> list[R]:
+def _matched[R: (EmergencyContact, InsurancePolicy, AgencyMembership)](document: list[R], account: list[R]) -> list[R]:
     """Each document row, or the first unmatched account row whose members equal every member
     the document row carries."""
     unmatched = list(account)
@@ -180,7 +186,43 @@ def propose(diver: ImportDiver, account: CheckinDetailsRead, sign_in: str, note:
                 account=account.insurance_policies, proposed=_matched(theirs_policies, account.insurance_policies)
             )
         )
+    memberships = _memberships(diver, note)
+    if memberships:
+        details.append(
+            ImportAgencyMembershipsDetail(
+                account=account.agency_memberships, proposed=_matched(memberships, account.agency_memberships)
+            )
+        )
     return details
+
+
+def _memberships(diver: ImportDiver, note: Note) -> list[AgencyMembership]:
+    """The agency memberships this app's writer put under its key, each held to what a save
+    takes. Any JSON is well-formed there (spec §5.5), so a row that is not one is dropped with a
+    note, never raised on."""
+    entry = (diver.extensions or {}).get(DIVEJSON_PRODUCER_KEY)
+    rows = entry.get("agency_memberships") if isinstance(entry, dict) else None
+    if not isinstance(rows, list):
+        return []
+    kept: list[AgencyMembership] = []
+    for row in rows:
+        try:
+            membership = AgencyMembershipInput.model_validate(row)
+        except ValidationError:
+            note(
+                ImportNoteCode.CHECK_IN_DETAIL_DROPPED,
+                "An agency membership in the document is not one this app can store, so it is not offered.",
+            )
+            continue
+        if len(kept) == MAX_AGENCY_MEMBERSHIPS:
+            note(
+                ImportNoteCode.CHECK_IN_DETAIL_DROPPED,
+                f"“{membership.agency}” is not offered: "
+                f"this app keeps at most {MAX_AGENCY_MEMBERSHIPS} {_LABELS['agency_memberships']}.",
+            )
+            continue
+        kept.append(AgencyMembership(**membership.model_dump()))
+    return kept
 
 
 def to_write(

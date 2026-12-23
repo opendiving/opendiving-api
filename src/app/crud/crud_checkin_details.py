@@ -5,8 +5,15 @@ from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..models.checkin_details import CheckinDetails, CheckinEmergencyContact, CheckinInsurancePolicy
+from ..models.checkin_details import (
+    CheckinAgencyMembership,
+    CheckinDetails,
+    CheckinEmergencyContact,
+    CheckinInsurancePolicy,
+)
 from ..schemas.checkin_details import (
+    AgencyMembership,
+    AgencyMembershipInput,
     CheckinDetailsRead,
     CheckinDetailsUpdate,
     EmergencyContact,
@@ -41,7 +48,19 @@ async def read_checkin_details(db: AsyncSession, *, user_id: int) -> CheckinDeta
         **({} if row is None else row._asdict()),
         emergency_contacts=[EmergencyContact(**contact._asdict()) for contact in contacts],
         insurance_policies=[InsurancePolicy(**policy._asdict()) for policy in policies],
+        agency_memberships=await read_agency_memberships(db, user_id=user_id),
     )
+
+
+async def read_agency_memberships(db: AsyncSession, *, user_id: int) -> list[AgencyMembership]:
+    """The account's agency memberships in its order - read on their own too, by the people
+    connected to the account."""
+    rows = await db.execute(
+        select(CheckinAgencyMembership.agency, CheckinAgencyMembership.number, CheckinAgencyMembership.website)
+        .where(CheckinAgencyMembership.user_id == user_id)
+        .order_by(CheckinAgencyMembership.position)
+    )
+    return [AgencyMembership(**row._asdict()) for row in rows]
 
 
 async def write_checkin_details(
@@ -68,6 +87,8 @@ async def write_checkin_details(
         await _replace_contacts(db, user_id, values.emergency_contacts)
     if values.insurance_policies is not None:
         await _replace_policies(db, user_id, values.insurance_policies)
+    if values.agency_memberships is not None:
+        await _replace_memberships(db, user_id, values.agency_memberships)
     if commit:
         await db.commit()
 
@@ -77,6 +98,14 @@ async def _replace_contacts(db: AsyncSession, user_id: int, contacts: Sequence[E
     db.add_all(
         CheckinEmergencyContact(user_id=user_id, position=position, **contact.model_dump())
         for position, contact in enumerate(contacts)
+    )
+
+
+async def _replace_memberships(db: AsyncSession, user_id: int, memberships: Sequence[AgencyMembershipInput]) -> None:
+    await db.execute(delete(CheckinAgencyMembership).where(CheckinAgencyMembership.user_id == user_id))
+    db.add_all(
+        CheckinAgencyMembership(user_id=user_id, position=position, **membership.model_dump())
+        for position, membership in enumerate(memberships)
     )
 
 

@@ -4097,10 +4097,11 @@ def _carried_crop(stored: ImportStoredFile) -> PictureCrop | None:
 
 
 def _carries_settings(extensions: dict[str, Any] | None) -> bool:
-    """Whether a diver's `extensions` hold anything but this app's tag list, which the import
-    reads - the settings `DIVER_NOT_APPLIED` says it does not apply."""
+    """Whether a diver's `extensions` hold anything but this app's tag list and agency
+    memberships, which the import reads - the settings `DIVER_NOT_APPLIED` says it does not
+    apply."""
     for key, entry in (extensions or {}).items():
-        if key != DIVEJSON_PRODUCER_KEY or not isinstance(entry, dict) or set(entry) - {"tags"}:
+        if key != DIVEJSON_PRODUCER_KEY or not isinstance(entry, dict) or set(entry) - {"tags", "agency_memberships"}:
             return True
     return False
 

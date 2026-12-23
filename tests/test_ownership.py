@@ -369,6 +369,9 @@ FETCH_OWNED_ROUTES = [
     ),
     OwnedRoute("POST", "/api/v1/person/{uuid}/disconnect", "src.app.api.v1.people:crud_people", "Person not found"),
     OwnedRoute("GET", "/api/v1/person/{uuid}/avatar", "src.app.api.v1.people:crud_people", "Person not found"),
+    OwnedRoute(
+        "GET", "/api/v1/person/{uuid}/agency-memberships", "src.app.api.v1.people:crud_people", "Person not found"
+    ),
     # No `GET`: a tag is read through `GET /tags` and on the dives that carry it.
     *(
         OwnedRoute(method, "/api/v1/tag/{uuid}", "src.app.api.v1.tags:crud_tags", "Tag not found", extra)

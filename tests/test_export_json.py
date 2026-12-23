@@ -40,7 +40,7 @@ from src.app.models.gear_service_record import GearServiceRecord
 from src.app.models.gear_service_schedule import GearServiceSchedule
 from src.app.models.trip import Trip
 from src.app.models.user_picture import UserPicture
-from src.app.schemas.checkin_details import CheckinDetailsRead, EmergencyContact, InsurancePolicy
+from src.app.schemas.checkin_details import AgencyMembership, CheckinDetailsRead, EmergencyContact, InsurancePolicy
 from src.app.schemas.export import DIVEJSON_FORMAT, DIVEJSON_VERSION, ExportCourse, ExportEnvelope
 from src.app.schemas.gear_item import GearType
 from src.app.schemas.location import LocationRead
@@ -604,6 +604,22 @@ class TestTheCheckInDetails:
             {"provider": "DiveAssure", "number": "DA-1"},
         ]
         assert set(diver["extensions"]["opendiving"]).isdisjoint(CheckinDetailsRead.model_fields)
+        _assert_conforms(document)
+
+    @pytest.mark.asyncio
+    async def test_the_agency_memberships_ride_the_producer_entry_until_the_format_has_a_member(self, monkeypatch):
+        memberships = [
+            AgencyMembership(agency="PADI", number="2211AB4471", website="https://www.padi.com"),
+            AgencyMembership(agency="Verband Deutscher Sporttaucher"),
+        ]
+        bundle = replace(full_bundle(), checkin_details=CheckinDetailsRead(agency_memberships=memberships))
+
+        document = await _render(bundle, monkeypatch)
+
+        assert document["diver"]["extensions"]["opendiving"]["agency_memberships"] == [
+            {"agency": "PADI", "number": "2211AB4471", "website": "https://www.padi.com"},
+            {"agency": "Verband Deutscher Sporttaucher"},
+        ]
         _assert_conforms(document)
 
     @pytest.mark.asyncio
