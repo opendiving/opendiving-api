@@ -1560,6 +1560,30 @@ class TestManyRecordsOfOneComputer:
         )
 
     @pytest.mark.asyncio
+    async def test_custom_properties_from_every_dive_survive_in_dive_order(
+        self, volume: Any, merging: None, async_db: AsyncSession, db: Session, diver: User
+    ) -> None:
+        dives = [dive for dive, _ in await _session(async_db, db, diver, SESSION[:3])]
+        for index, dive in enumerate(dives):
+            dive.custom_properties = [
+                {"key": "Serial" if index == 0 else "serial", "value": f"SN-{index}"},
+                {"key": f"Stage {index}", "value": "Kept"},
+            ]
+        db.commit()
+
+        result = await _merge(async_db, diver, *reversed(dives))
+
+        expected = [
+            {"key": "Serial", "value": "SN-0; SN-1; SN-2"},
+            {"key": "Stage 0", "value": "Kept"},
+            {"key": "Stage 1", "value": "Kept"},
+            {"key": "Stage 2", "value": "Kept"},
+        ]
+        assert [prop.model_dump() for prop in result.dive.custom_properties] == expected
+        stored = await async_db.scalar(select(Dive.custom_properties).where(Dive.id == dives[0].id))
+        assert stored == expected
+
+    @pytest.mark.asyncio
     async def test_a_tank_starts_on_the_first_records_pressure_and_ends_on_the_last(
         self, volume: Any, merging: None, async_db: AsyncSession, db: Session, diver: User
     ) -> None:

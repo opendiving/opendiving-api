@@ -16,6 +16,7 @@ from ..core.schemas import (
     StoredVocabulary,
     Trimmed,
 )
+from .custom_property import CustomPropertiesRead, CustomPropertiesUpdate, CustomPropertiesWrite
 from .dive_site import ExternalId, ExternalIdRead, canonical_external_ids
 from .link import LinkRead, LinksRead, LinksUpdate, LinksWrite
 from .location import Latitude, Longitude, WholeCoordinatePair
@@ -201,7 +202,7 @@ _EXTERNAL_IDS_DESCRIPTION = (
 )
 
 
-class _ContactWriteFields(BaseModel):
+class _ContactWriteFields(CustomPropertiesWrite):
     """The members a write validates and a read does not: the role vocabulary, the email
     address, the links and the registry entries. A read carries them as the strings they
     are - see *"A stored vocabulary is read back as a string"* in DECISIONS.md."""
@@ -233,7 +234,7 @@ class _ContactWriteFields(BaseModel):
         return canonical_external_ids(value)
 
 
-class _ContactReadFields(BaseModel):
+class _ContactReadFields(CustomPropertiesRead):
     roles: Annotated[list[StoredVocabulary], Field(default_factory=list)]
     email: str | None = None
     links: LinksRead
@@ -276,7 +277,7 @@ class ContactCreateInternal(ContactBase, _ContactWriteFields, ContactAddressColu
     user_id: int
 
 
-class _ContactUpdateFields(WholeCoordinatePair, RejectsExplicitNulls):
+class _ContactUpdateFields(CustomPropertiesUpdate, WholeCoordinatePair, RejectsExplicitNulls):
     """What both update shapes carry, which is everything but the address.
 
     `phone` and `email` are nullable and stay off `NON_NULLABLE_FIELDS`, so an explicit null
@@ -286,7 +287,14 @@ class _ContactUpdateFields(WholeCoordinatePair, RejectsExplicitNulls):
     `null` clears the position.
     """
 
-    NON_NULLABLE_FIELDS: ClassVar[tuple[str, ...]] = ("name", "roles", "links", "external_ids", "notes")
+    NON_NULLABLE_FIELDS: ClassVar[tuple[str, ...]] = (
+        "name",
+        "roles",
+        "links",
+        "external_ids",
+        "notes",
+        "custom_properties",
+    )
 
     name: Annotated[
         Annotated[str, Trimmed] | None,

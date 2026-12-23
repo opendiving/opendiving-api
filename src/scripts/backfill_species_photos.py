@@ -256,6 +256,8 @@ async def recheck_photo_size(session: AsyncSession, *, dry_run: bool = False) ->
     """
     measured = 0
     dropped = 0
+    width: int | None
+    height: int | None
     for photo in await _stored_photos(session):
         try:
             width, height = species_photos.measure_photo(await blob_store.get(photo.storage_key))
